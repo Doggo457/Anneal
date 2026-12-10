@@ -27,7 +27,7 @@ min_free_gb: 40            # 3 Dec 2026: was 60. Training only needs about 2 GB 
 valloss: true
 milestone_evalplus: true   # EvalPlus on rounds that pass the keep rule only; since 21 Oct 2026 a no-worse check against the
                            # base (rules.evalplus_guard), not a measure of gain
-pause_after_rejects_in_row: -1  # 0 = never pause; check-ins change the recipe instead (1 from 28 Oct 2026 until round 3's change was in, so the loop held after round 2)
+pause_after_rejects_in_row: 0   # 0 = never pause; check-ins change the recipe instead (1 from 28 Oct 2026 until round 3's change was in, so the loop held after round 2)
                                 # 1 again from 9 Nov 2026 while round 3's strength is checked (scripts/scale_curve.py): if round 3 is
                                 # rejected the loop waits before planning round 4 (PC r005); back to 0 after the check
                                 # 0 again from 10 Nov 2026: round 3 was kept against the base, so that wait is not needed,
@@ -37,6 +37,7 @@ pause_after_rejects_in_row: -1  # 0 = never pause; check-ins change the recipe i
                                 # that code never pauses on a value under 0. Stays -1 until round 7's new setup is in
                                 # (10 Dec 2026, my call: the loop stops once round 6 is scored), and until the loop that
                                 # is running round 6 has stopped (its code reads 0 as "don't pause"); back to 0 then.
+                                # 0 again from 10 Dec 2026: round 6 was scored and that loop had stopped.
 build_check: {groups: [code], languages: [go, rust, cpp, java, typescript], workers: 4}   # 10 Dec 2026, my call
                            # after round 6's Go drop on the coding test: fresh rows from the code sources whose answer
                            # is a whole Go, Rust, C++ or Java program are built with the test's own compilers first
@@ -50,7 +51,7 @@ prototype_rounds: [2]      # 27 Oct 2026: round 2, the first training round, is 
                            # answers the whole gate (no early look), runs every check (BFCL, CWEval, EvalPlus) whatever
                            # the keep rule says, and a reject keeps its adapter, checkpoints and GGUF. The keep rule still
                            # decides what the next round continues from.
-hold_before_train: [8]     # a listed round waits once its data is built (no train stage yet), for training outside
+hold_before_train: []      # a listed round waits once its data is built (no train stage yet), for training outside
                            # the loop (scripts/strength_sweep.py). Round 3 waited here 30 Oct-1 Nov 2026 for three
                            # learning rates; dropped 1 Nov: rounds train as usual and are used at adapter_scale.
                            # [5] from 9 Nov 2026: if round 3 (PC r004) is kept, round 4 (r005) waits here while round
@@ -59,6 +60,7 @@ hold_before_train: [8]     # a listed round waits once its data is built (no tra
                            # is being done differently, so round 7 can't train on this recipe even if the loop restarts.
                            # Kept while round 7's new recipe (weak-areas-r7) goes in: round 7 plans and builds its data,
                            # then waits here so its tier counts can be checked before it trains.
+                           # Back to [] on 10 Dec 2026 once round 7's counts were checked: round 7 trains.
 adapter_scale: 0.25        # 1 Nov 2026: every test uses a round's adapter at 0.25 strength (lora_alpha x 0.25), from
                            # the strength curve on round 2 (research/strength/curve.md: 42 of 60 gate problems at 0.25
                            # against 40 for the base and 33 at full strength; BFCL 96, 92 and 72 of 150). Training
