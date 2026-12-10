@@ -4619,3 +4619,126 @@ def _replan_round_init_round(tmp):
     assert r3["status"] in ("kept", "rejected", "passed"), r3
     assert st["best"]["round"] != 3 or st["best"]["init_round"] == 1, st["best"]
     assert r3["status"] == "kept" or st["best"]["round"] != 3
+
+
+def test_set_best_and_replay_round():
+    """10 Dec 2026 (loop.yaml set_best and replan_round replay_round), my call "it says round 6 is best remove that it
+    should be round 4", as on the PC: r002 was the best, r003 continued it and became the best (clearly better), and
+    r004 was planned from r003 (every row of r003 plus its fresh rows) and paused in training. set_best {round 2,
+    from_round 3} makes r002 the best again with its record exactly as it was, r003 passed (files stay), with nothing
+    else run or written (--set-best-only), once; replan_round {round 4, init_round 2, replay_round 3} then plans r004
+    again on the same rows (r003's rows plus its own), trained from r002's adapter and judged against r002; kept and
+    clearly better, its rows are r003's plus its own. The other order (replan first, then set_best) points the plan at
+    r002. Checks that fail change nothing."""
+    for order in ("set_best_first", "replan_first"):
+        tmp = tempfile.mkdtemp(prefix="anneal-loop-test-")
+        saved = dict(PASSING)
+        before = world_patches()
+        try:
+            _set_best_and_replay_round(tmp, order)
+        finally:
+            restore_world(before)
+            PASSING.clear()
+            PASSING.update(saved)
+            restore_polyglot()
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _set_best_and_replay_round(tmp, order):
+    import yaml
+    w, cpath = setup_world(tmp)
+    w.pause_train_once = {"loop-r004"}
+    cfg = L.load_config(cpath)
+    cfg.update(score_first_run=False, compare_to="base", second_pass="worse", new_best="clearly_better",
+               replay_all=True, recipes=[])  # every round on the default recipe (continue the best)
+    cfg["rules"].update(par_rule=True, gate_tolerance=0.05)
+    yaml.safe_dump(cfg, open(cpath, "w", encoding="utf-8"), sort_keys=False)
+    run_dir = os.path.join(tmp, "results", "loop")
+    args = ["--config", cpath, "--run-dir", run_dir, "--max-rounds", "1"]
+    rd = lambda n: os.path.join(run_dir, "rounds", f"r{n:03d}")  # noqa: E731
+    done = lambda n, stage: json.load(open(os.path.join(rd(n), "stages", f"{stage}.done.json")))  # noqa: E731
+    state = lambda: json.load(open(os.path.join(run_dir, "state.json")))  # noqa: E731
+    rec = lambda n: [r for r in state()["rounds"] if r["round"] == n][0]  # noqa: E731
+    raw = lambda name: open(os.path.join(run_dir, name), "rb").read()  # noqa: E731
+    flat = lambda parts: sorted((n, i) for n, ix in parts for i in ix)  # noqa: E731
+    half = lambda k: set(range(k)) | set(range(20, 20 + k))  # noqa: E731
+    PASSING.update({None: half(10), "r002": half(15), "r003": half(18), "r004": half(19)})
+
+    def set_cfg(**kw):
+        c = L.load_config(cpath)
+        for k, v in kw.items():
+            if v is None:
+                c.pop(k, None)
+            else:
+                c[k] = v
+        yaml.safe_dump(c, open(cpath, "w", encoding="utf-8"), sort_keys=False)
+
+    assert run_main(args) == 0
+    best2 = state()["best"]
+    assert best2["round"] == 2
+    assert run_main(args) == 0
+    best3 = state()["best"]
+    assert best3["round"] == 3 and rec(3)["status"] == "kept" and rec(3)["best_before"] == 2
+    assert run_main(args) == 0
+    assert json.load(open(os.path.join(run_dir, "status.json")))["state"] == "paused"
+    plan4 = done(4, "plan")
+    assert plan4["best_round"] == 3 and flat(plan4["replay"]) == flat(best3["lineage"]), plan4
+    sb = {"round": 2, "from_round": 3, "note": "my call: round 2 is the best"}
+    rp = {"round": 4, "init_round": 2, "replay_round": 3, "note": "my call: from round 2 on round 3's rows"}
+    sbo = args + ["--set-best-only"]
+    if order == "replan_first":  # replan_round runs while r003 is still the best (replay_round 3 is the best then)
+        set_cfg(replan_round=rp, hold_before_train=[4])
+        assert run_main(args) == 0
+        p = done(4, "plan")
+        assert p["best_round"] == 3 and p["init_round"] == 2 and "lineage_base" not in p and p.get("replanned")
+        assert flat(p["replay"]) == flat(best3["lineage"])
+    # checks that fail change nothing
+    keep = {n: raw(n) for n in ("state.json", "status.json")}
+    plan_now = done(4, "plan")
+    set_cfg(set_best=dict(sb, expect_sha="0000"))
+    assert run_main(sbo) == 2 and keep == {n: raw(n) for n in keep}
+    set_cfg(set_best=dict(sb, round=1))  # round 1 is a record round, not kept
+    assert run_main(sbo) == 2 and keep == {n: raw(n) for n in keep}
+    if order == "set_best_first":  # r004 is planned from r003 with no replan_round to train it from r002: waits
+        set_cfg(set_best=sb, replan_round=None)
+        assert run_main(sbo) == 2 and keep == {n: raw(n) for n in keep}
+        set_cfg(replan_round=dict(rp, init_round=3))
+        assert run_main(sbo) == 2 and keep == {n: raw(n) for n in keep}
+        set_cfg(replan_round=rp)
+    # the dry run: r002's record rebuilt exactly as it was when r002 was the best, nothing written
+    set_cfg(set_best=dict(sb, expect_sha=L.record_sha(best2)[:12]))
+    assert run_main(sbo + ["--dry-run"]) == 0 and keep == {n: raw(n) for n in keep} and done(4, "plan") == plan_now
+    # for real
+    assert os.path.exists(os.path.join(run_dir, "STOP")) is False
+    assert run_main(sbo) == 0
+    st = state()
+    assert st["best"] == best2, (st["best"], best2)
+    assert st["best_set"]["from"] == best3 and st["best_set"]["round"] == 2
+    assert rec(3)["status"] == "passed" and rec(3)["best_set"]["best"] == 2 and st["rejects_in_row"] == 1
+    assert raw("status.json") == keep["status.json"] and not os.path.exists(os.path.join(run_dir, "loop.pid"))
+    assert "Not the best from" in open(os.path.join(rd(3), "report.md")).read()
+    assert "Best so far: round 2 (r002)" in open(os.path.join(run_dir, "summary.md")).read()
+    assert os.path.exists(os.path.join(rd(3), "train", "adapter", "adapter_config.json"))
+    p = done(4, "plan")
+    if order == "replan_first":
+        assert p["best_round"] == 2 and p["replay_round"] == 3 and p["lineage_base"] == best3["lineage"]
+        assert st["best_set"]["plans_pointed"] == [os.path.join("rounds", "r004", "stages", "plan.done.json")]
+    else:
+        assert p == plan_now and st["best_set"]["plans_pointed"] == []
+    # once
+    st_now = raw("state.json")
+    assert run_main(sbo) == 0 and raw("state.json") == st_now
+    # the loop: r004 (replanned now, or already) trains from r002 on r003's rows plus its own, judged against r002
+    set_cfg(hold_before_train=[])
+    assert run_main(args) == 0, open(os.path.join(run_dir, "status.json")).read()
+    p4 = done(4, "plan")
+    assert p4["init_round"] == 2 and p4["init_adapter"].replace("\\", "/").endswith("r002/train/adapter"), p4
+    assert p4["best_round"] == 2 and p4["slices"] == plan4["slices"] and flat(p4["replay"]) == flat(best3["lineage"])
+    assert p4["rows"] == plan4["rows"], (p4["rows"], plan4["rows"])
+    y4 = yaml.safe_load(open(os.path.join(rd(4), "train.yaml")))
+    assert y4["init_adapter"].endswith("r002/train/adapter"), y4
+    r4 = rec(4)
+    assert r4["status"] == "kept" and r4["vs_best"]["best_round"] == 2 and r4["vs_best"]["promoted"], r4
+    b = state()["best"]
+    assert b["round"] == 4 and b["init_round"] == 2
+    assert b["lineage"] == best3["lineage"] + [[nm, ix] for nm, ix in p4["slices"].items()], b["lineage"]

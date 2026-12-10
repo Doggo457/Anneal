@@ -160,11 +160,17 @@ close_round: {round: 6, note: "My call on 23 Nov 2026: round 5 (retrained from t
 # close_round (23 Nov 2026, once): round 5 (r006), kept against the base on par on 21 Nov and stopped by the driver
 # change before EvalPlus, ends as passed where it stands: round 4 (r005) stays the best, its files stay, one more
 # reject in a row; it had no fresh rows, so nothing rolls forward.
-replan_round: {round: 8, init_round: 5, note: "My call on 10 Dec 2026: round 7 trains from round 4's adapter, not round 6's, on the same rows (all of round 6's rows plus the 3,000 weak-area rows)."}
+set_best: {round: 5, from_round: 7, expect_sha: 92bcc003346ab644, note: "My call on 10 Dec 2026: round 4 is the best, not round 6. Round 7 trains from round 4's adapter and is judged against round 4."}
+# set_best (10 Dec 2026, once), my call "it says round 6 is best remove that it should be round 4": round 4 (r005) is
+# the best again in place of round 6 (r007), with round 4's record as it was before round 6 became the best (its 3,000
+# rows; expect_sha checks it); round 6 is passed and its files stay. Run on the PC with the loop stopped
+# (loop.py --set-best-only), so the Training page shows round 4 as the best before round 7 starts.
+replan_round: {round: 8, init_round: 5, replay_round: 7, note: "My call on 10 Dec 2026: round 7 trains from round 4's adapter, not round 6's, on the same rows (all of round 6's rows plus the 3,000 weak-area rows), and is judged against round 4, the best."}
 # replan_round (10 Dec 2026, once): round 7 (r008) started from round 6's adapter and I cancelled it at step 13. It keeps
-# its 3,000 fresh rows, takes every row of the best (round 6) again, and trains from round 4's (r005) adapter from the
-# start (init_round 5; its first plan, data and training renamed .stale-TIME). The best stays round 6 and round 7 is
-# judged against it as usual. It still waits at hold_before_train [8] until I say go.
+# its 3,000 fresh rows, takes every row of round 6 again (replay_round 7: round 6 is no longer the best, set_best), and
+# trains from round 4's (r005) adapter from the start (init_round 5; its first plan, data and training renamed
+# .stale-TIME). It is judged against round 4, the best; kept and clearly better, its rows are round 6's plus its own.
+# It still waits at hold_before_train [8] until I say go.
 # Earlier: round 7 here (24 Nov 2026): round 6 kept its 1,000 fresh rows and drew 3,000 more, with all of round 4's rows.
 # replan_round (24 Nov 2026, once): round 6 (r007) started on 23 Nov on 1,000 fresh rows plus 250 of round 4's rows. It
 # keeps its 1,000 fresh rows, draws 3,000 more at the usual mix and rules (round 6 only; later rounds take 1,000), takes

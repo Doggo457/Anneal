@@ -133,6 +133,16 @@ fingerprint, evalplus_base). loop.yaml close_round: {round: N, note: why} ends r
 finished, as passed where it stands (no more checks): the best stays, its files stay, its new rows roll forward, one
 more reject in a row.
 
+Round 4 is the best, not round 6 (10 Dec 2026), my call: "it says round 6 is best remove that it should be round 4".
+loop.yaml set_best: {round: M, from_round: N, note: why} makes kept round M the best again in place of round N, once,
+without a test. M's best record is rebuilt from its round folder as it was written when M became the best (its rows:
+round N's rows less N's own new rows, as N continued M), N's record is kept in state["best_set"], and round N is passed
+(its files stay, one more reject in a row; nothing rolls forward, as the round after it replays N's rows). A later
+round not trained to the end must train from M's adapter (replan_round init_round M). replan_round replay_round: N
+replays round N's rows instead of the best's, and that round's rows, if it becomes the best, are N's rows plus its own
+new ones. expect_sha: the first hex digits of the new record's sha256 (sorted, compact JSON), checked before anything
+changes. loop.py --set-best-only [--dry-run] does this alone, with the loop stopped: nothing else runs or is written.
+
 Back to the old driver (26 Nov 2026), my call: "the amd drivers crashed we need to revert to a working version".
 loop.yaml driver_back: {driver: X} undoes a new_driver move once the PC is back on X, the driver of the settings
 recorded before that move, as long as nothing has been answered on the new driver yet: those settings are recorded
@@ -519,6 +529,11 @@ def file_sha(path):
 
 
 SHAPE_KEYS = ("lora_r", "lora_alpha", "target_modules", "expect_trainable_params")
+
+
+def record_sha(rec):
+    """sha256 of a best record as sorted, compact JSON (loop.yaml set_best expect_sha)."""
+    return hashlib.sha256(json.dumps(rec, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
 def lora_shape(train_cfg):
@@ -1576,6 +1591,120 @@ class Loop(fr.Controller):
                               "round": int(best["round"])})
         return out
 
+    def best_record(self, m, lineage):
+        """Kept round m's best record as finish wrote it when round m became the best, with `lineage` as its rows."""
+        saved = self.rnum, self.rdir
+        self.enter_round(m)
+        try:
+            plan, ev, conf = self.done("plan"), self.done("evaluate"), self.done("confirm")
+            if plan is None or ev is None:
+                raise Waiting(f"loop.yaml set_best: round {m} has no plan or gate pass on record")
+            src = conf or ev
+            return {"round": m, "name": f"r{m:03d}", "adapter": os.path.join(self.rdir, "train", "adapter"),
+                    "gguf": self.round_gguf(), "adapter_scale": float(plan.get("adapter_scale", 1.0)),
+                    "gate_rows": src["gate_rows"], "gate_seed": src["gate_seed"],
+                    "gate_passes": self.round_passes(self.rdir), "lineage": lineage,
+                    "lora_shape": lora_shape(plan["train"]), "init": plan["init"],
+                    **({"init_round": plan["init_round"]} if plan.get("init_round") is not None else {}),
+                    "train_shape": {k: plan["train"][k] for k in SHAPE_KEYS if plan["train"].get(k) is not None},
+                    "recipe": plan["recipe"]["id"],
+                    **{h["key"]: (self.done(h["stage"]) or {}).get("own") for h in HELDOUT.values()}}
+        finally:
+            self.rnum, self.rdir = saved
+
+    def set_best(self, cfg, dry_run=False):
+        """loop.yaml set_best (10 Dec 2026, once): {round: M, from_round: N, note: why, expect_sha: hex}. Kept round M is
+        the best again in place of round N, by my call (no test). M's record is rebuilt (best_record) with N's rows less
+        N's own new rows (N continued M, so N's rows are M's plus its own); N's record goes to state["best_set"] and
+        round N is passed: its files stay, one more reject in a row, nothing rolls forward (the round planned after it
+        replays N's rows: replan_round replay_round). Every later round must not be trained to the end and, if planned,
+        must train from M's adapter: replanned with init_round M (its plan then points at M as the best, with N's rows
+        behind it), or about to be (loop.yaml replan_round for it with init_round M, not done yet). All checks come
+        before anything is written. dry_run: checks and the new record only. Returns the new record, None if there is
+        nothing to do."""
+        sb = cfg.get("set_best")
+        if not sb:
+            return None
+        m, n = int(sb["round"]), int(sb["from_round"])
+        prev = self.state.get("best_set")
+        if prev and int(prev.get("round", -1)) == m and int((prev.get("from") or {}).get("round", -1)) == n:
+            return None
+        best = self.state["best"]
+        if int(best["round"]) != n:
+            raise Waiting(f"loop.yaml set_best: the best is round {best['round']}, not round {n}")
+        recs = {r["round"]: r for r in self.state["rounds"]}
+        if (recs.get(m) or {}).get("status") != "kept" or (recs.get(n) or {}).get("status") != "kept":
+            raise Waiting(f"loop.yaml set_best: rounds {m} and {n} must both be kept (round {m} is "
+                          f"{(recs.get(m) or {}).get('status')}, round {n} is {(recs.get(n) or {}).get('status')})")
+        nplan = self.read_json(os.path.join(self.dir, "rounds", f"r{n:03d}", "stages", "plan.done.json")) or {}
+        if nplan.get("init") != "best" or nplan.get("best_round") != m or recs[n].get("best_before") != m:
+            raise Waiting(f"loop.yaml set_best: round {n} did not continue round {m} (init {nplan.get('init')}, planned "
+                          f"from round {nplan.get('best_round')}, judged against round {recs[n].get('best_before')})")
+        new_rows = ([[nm, list(ix)] for nm, ix in nplan.get("rolled") or []]
+                    + [[nm, list(ix)] for nm, ix in (nplan.get("slices") or {}).items()])
+        lin = [[nm, list(ix)] for nm, ix in best["lineage"]]
+        k = len(lin) - len(new_rows)
+        if operator.lt(k, 0) or lin[k:] != new_rows:
+            raise Waiting(f"loop.yaml set_best: round {n}'s rows do not end with its own {len(new_rows)} groups of new "
+                          f"rows, so round {m}'s rows can't be told apart")
+        ad = os.path.join(self.dir, "rounds", f"r{m:03d}", "train", "adapter")
+        if not os.path.exists(os.path.join(ad, "adapter_config.json")):
+            raise Waiting(f"loop.yaml set_best: round {m}'s adapter is missing ({ad})")
+        rec = self.best_record(m, lin[:k])
+        if rec["adapter"] != ad:
+            raise Waiting(f"loop.yaml set_best: round {m}'s adapter is {rec['adapter']}, not {ad}")
+        want = str(sb.get("expect_sha") or "").strip().lower()
+        if want and not record_sha(rec).startswith(want):
+            raise Waiting(f"loop.yaml set_best: round {m}'s rebuilt record has sha256 {record_sha(rec)[:16]}, not "
+                          f"{want}: nothing changed")
+        rp = cfg.get("replan_round") or {}
+        replanned = self.state.get("replanned") or {}
+        fix = []  # (path, plan) of replanned later rounds, pointed at M
+        for r in self.state["rounds"]:
+            j = int(r["round"])
+            if not operator.gt(j, n):
+                continue
+            sdir = os.path.join(self.dir, "rounds", f"r{j:03d}", "stages")
+            if r.get("status") != "running" or os.path.exists(os.path.join(sdir, "train.done.json")):
+                raise Waiting(f"loop.yaml set_best: round {j} is {r.get('status')}"
+                              + (" and trained" if os.path.exists(os.path.join(sdir, "train.done.json")) else ""))
+            p = self.read_json(os.path.join(sdir, "plan.done.json"))
+            if p is None:
+                continue  # not planned yet: planned from the best when it is
+            pending = (rp.get("round") is not None and int(rp["round"]) == j and rp.get("init_round") is not None
+                       and int(rp["init_round"]) == m)
+            if p.get("replanned") and p.get("init_round") == m and p.get("best_round") in (n, m):
+                if p.get("best_round") == n:
+                    fix.append((os.path.join(sdir, "plan.done.json"),
+                                dict(p, best_round=m, replay_round=n, lineage_base=lin)))
+            elif pending and str(j) not in replanned:
+                pass  # replan_round sets this plan aside and plans it again from M's adapter, replaying N's rows
+            else:
+                raise Waiting(f"loop.yaml set_best: round {j} is planned from round {p.get('best_round')} and does not "
+                              f"train from round {m}'s adapter: plan it again with replan_round (init_round {m}) first")
+        if dry_run:
+            return rec
+        note = str(sb.get("note") or "").strip()
+        now = time.strftime("%Y-%m-%d %H:%M:%S")
+        for path, p in fix:  # before the state: a stop in between runs this again, and these plans then pass as they are
+            write_json(path, p)
+        self.state["best_set"] = {"round": m, "from": best, "time": now, "note": note, "record_sha": record_sha(rec)[:16],
+                                  "plans_pointed": [os.path.relpath(path, self.dir) for path, _ in fix]}
+        self.state["best"] = rec
+        recs[n]["status"] = "passed"
+        recs[n]["best_set"] = {"time": now, "best": m, "note": note}
+        self.state["rejects_in_row"] = int(self.state.get("rejects_in_row") or 0) + 1
+        self.save()
+        with open(os.path.join(self.dir, "rounds", f"r{n:03d}", "report.md"), "a", encoding="utf-8") as fh:
+            fh.write(f"\n## Not the best from {now} (loop.yaml set_best)\n\n" + (f"{note}\n\n" if note else "")
+                     + f"Round {m} is the best again; this round is passed and its files stay.\n")
+        self.write_summary()
+        self.log(f"loop.yaml set_best: round {m} is the best again in place of round {n} ({len(rec['lineage'])} groups, "
+                 f"{sum(len(ix) for _, ix in rec['lineage'])} rows; record {record_sha(rec)[:16]}); round {n} passed"
+                 + (f"; plans pointed at round {m}: {[os.path.relpath(p, self.dir) for p, _ in fix]}" if fix else "")
+                 + (f" ({note})" if note else ""))
+        return rec
+
     def close_round(self, cfg):
         """loop.yaml close_round (23 Nov 2026): {round: N, note: why}. Round N, kept against the base by decide but not
         finished, ends as passed where it stands: no more checks, the best stays, its files stay, its new rows roll
@@ -1644,7 +1773,9 @@ class Loop(fr.Controller):
         trains again from the start. Once (state["replanned"]); resumable: the old plan is set aside and recorded
         before any rows are drawn, and the draw is never repeated. init_round: M (10 Dec 2026) trains it from kept round
         M's adapter instead of the best's (same rows: the best's rows replayed plus its own fresh rows); the best and
-        how the round is judged stay as they are."""
+        how the round is judged stay as they are. replay_round: R (10 Dec 2026) replays round R's rows instead of the
+        best's, where R is the best or the round loop.yaml set_best replaced; with R not the best, the round's rows on a
+        keep are R's rows plus its own new ones (plan lineage_base), and it must train from init_round's adapter."""
         rp = cfg.get("replan_round")
         if not rp:
             return
@@ -1656,6 +1787,16 @@ class Loop(fr.Controller):
         rec = next((r for r in self.state["rounds"] if r["round"] == n), None)
         if (entry and entry.get("phase") != "drawing") or rec is None or rec.get("status") != "running":
             return
+        moved = (self.state.get("best_set") or {}).get("from") or {}  # the best set_best replaced, if any
+        best = self.state["best"]
+        rr = int(rp["replay_round"]) if rp.get("replay_round") is not None else int(best["round"])
+        if rr == int(best["round"]):
+            src_lineage, base_fields = best["lineage"], {}
+        elif moved and rr == int(moved["round"]) and init_round is not None:
+            src_lineage, base_fields = moved["lineage"], {"replay_round": rr, "lineage_base": moved["lineage"]}
+        else:
+            raise Waiting(f"loop.yaml replan_round: replay_round {rr} is not the best (round {best['round']}), nor the "
+                          "round set_best replaced with init_round given")
         init_fields = {}
         if init_round is not None:  # checked before anything is set aside
             m = int(init_round)
@@ -1677,7 +1818,8 @@ class Loop(fr.Controller):
                 if self.done("train") is not None:
                     raise Waiting(f"loop.yaml replan_round: round {n} has finished training, so it can't be planned "
                                   "again")
-                if plan.get("init") != "best" or plan.get("adopted_from") or plan.get("best_round") != best["round"]:
+                if plan.get("init") != "best" or plan.get("adopted_from") or plan.get("best_round") not in (
+                        best["round"], moved.get("round") if init_round is not None else best["round"]):
                     raise Waiting(f"loop.yaml replan_round: round {n} does not continue the best (round "
                                   f"{best['round']}), so it can't be planned again this way")
                 cfg_x = self.extra_rows_cfg(cfg, extra)
@@ -1730,11 +1872,12 @@ class Loop(fr.Controller):
                     return cache[name]
 
                 n_new = sum(len(ix) for ix in slices.values()) + sum(len(ix) for _, ix in plan.get("rolled") or [])
-                pool, dropped = filter_rolled(best["lineage"], srcs, index)
+                pool, dropped = filter_rolled(src_lineage, srcs, index)
                 replay = pick_replay(pool, replay_count(cfg, plan["recipe"], pool, n_new), n)
                 rows = n_new + sum(len(ix) for _, ix in plan.get("lineage") or []) + sum(len(ix) for _, ix in replay)
-                new = dict({k: v for k, v in plan.items() if k != "finished"}, slices=slices, replay=replay,
-                           replay_dropped=dropped, rows=rows, **init_fields,
+                new = dict({k: v for k, v in plan.items() if k not in ("finished", "replay_round", "lineage_base")},
+                           slices=slices, replay=replay, replay_dropped=dropped, rows=rows, best_round=best["round"],
+                           **init_fields, **base_fields,
                            replanned={"time": time.strftime("%Y-%m-%d %H:%M:%S"), "note": str(rp.get("note") or "").strip(),
                                       "rows_before": plan.get("rows"), "fresh_added": added,
                                       "replay_before": sum(len(ix) for _, ix in plan.get("replay") or []),
@@ -1752,8 +1895,9 @@ class Loop(fr.Controller):
                 done_log[str(n)]["init_round"] = new["init_round"]
                 self.save()
             self.log(f"loop.yaml replan_round: round {n} planned again: {n_fresh} fresh rows ("
-                     f"{sum(r['fresh_added'].values())} added: {r['fresh_added']}), {n_replay} of the best's (round "
-                     f"{best['round']}) rows replayed, {new['rows']} rows in all (was {r['rows_before']}); its plan, "
+                     f"{sum(r['fresh_added'].values())} added: {r['fresh_added']}), {n_replay} of round "
+                     f"{new.get('replay_round', best['round'])}'s rows replayed (the best is round {best['round']}), "
+                     f"{new['rows']} rows in all (was {r['rows_before']}); its plan, "
                      f"data and training so far set aside ({r['set_aside']})"
                      + (f"; it trains from round {new['init_round']}'s adapter" if new.get("init_round") is not None
                         else "") + (f" ({r['note']})" if r["note"] else ""))
@@ -2964,8 +3108,8 @@ class Loop(fr.Controller):
                                   "adapter_scale": float(plan.get("adapter_scale", 1.0)),
                                   "gate_rows": (conf or ev)["gate_rows"], "gate_seed": (conf or ev)["gate_seed"],
                                   "gate_passes": self.round_passes(self.rdir),
-                                  "lineage": (plan["lineage"] if plan["init"] == "base_lineage" else best["lineage"])
-                                  + new_rows,
+                                  "lineage": (plan["lineage"] if plan["init"] == "base_lineage"
+                                              else plan.get("lineage_base") or best["lineage"]) + new_rows,
                                   "lora_shape": lora_shape(plan["train"]), "init": plan["init"],
                                   **({"init_round": plan["init_round"]} if plan.get("init_round") is not None else {}),
                                   "train_shape": {k: plan["train"][k] for k in SHAPE_KEYS if plan["train"].get(k) is not None},
@@ -3205,6 +3349,36 @@ def _count(xs):
     return out
 
 
+def set_best_only(args, run, lock):
+    """loop.py --set-best-only [--dry-run]: loop.yaml set_best alone, with the loop stopped (main holds its lock).
+    The STOP file, run.log and status.json are left as they are. Exit 0 done (or already done), 2 waiting."""
+    c = None
+    try:
+        c = Loop(args, run)
+        cfg = load_config(args.config)
+        rec = c.set_best(cfg, dry_run=args.dry_run)
+        if rec is None:
+            print("set_best: nothing to do (no set_best in loop.yaml, or already done)")
+        else:
+            brief = {k: v for k, v in rec.items() if k != "lineage"}
+            brief["lineage"] = [[nm, len(ix)] for nm, ix in rec["lineage"]]
+            print(("set_best (dry run, nothing written): " if args.dry_run else "set_best done: ")
+                  + json.dumps(brief, sort_keys=True))
+            print(f"set_best: record sha256 {record_sha(rec)}; {sum(len(ix) for _, ix in rec['lineage'])} rows")
+        return 0
+    except Waiting as w:
+        print(f"set_best: waiting: {w}")
+        return 2
+    finally:
+        if c is not None:
+            c.stop.set()
+        try:
+            if int(open(lock, encoding="utf-8").read().strip() or 0) == os.getpid():
+                os.remove(lock)
+        except (OSError, ValueError):
+            pass
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--run-dir", default=os.path.join(RESULTS_DIR, "loop"))
@@ -3212,6 +3386,9 @@ def main():
     ap.add_argument("--prepare-only", action="store_true", help="prepare the source pools (CPU only) and exit")
     ap.add_argument("--max-rounds", type=int, default=0, help="stop after this many training rounds (0 = no limit)")
     ap.add_argument("--config", default=CONFIG)
+    ap.add_argument("--set-best-only", action="store_true",
+                    help="loop.yaml set_best alone (the loop must be stopped): nothing else runs or is written")
+    ap.add_argument("--dry-run", action="store_true", help="with --set-best-only: the checks and the new record only")
     args = ap.parse_args()
     if args.prepare_only and args.run_dir == ap.get_default("run_dir"):
         # its own folder: results\loop must not exist before the portal starts the run "loop" (the portal renames a
@@ -3228,6 +3405,8 @@ def main():
         return 3
     with open(lock, "w", encoding="utf-8") as fh:
         fh.write(str(os.getpid()))
+    if args.set_best_only:
+        return set_best_only(args, run, lock)
     if os.path.exists(run.stop_path):
         os.remove(run.stop_path)  # starting again means the stop request has been handled
     run.capture_output()
@@ -3258,6 +3437,7 @@ def main():
                 if not os.path.exists(c.guard_file(cfg, name)):
                     raise Waiting(f"the {GUARDS[name]['label']} check is not built: run {GUARDS[name]['build']}")
             c.close_round(cfg)
+            c.set_best(cfg)
             c.replan_round(cfg)
             c.rejudge_best(cfg)
             pause_after = int(cfg.get("pause_after_rejects_in_row") or 0)  # under 0: no pause (it holds older code)
