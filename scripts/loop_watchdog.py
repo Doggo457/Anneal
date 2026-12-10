@@ -8,12 +8,16 @@ asks the portal (http://127.0.0.1:8080/api/training) what state the runs are in 
   - loop ended by a crash or reboot                             -> resume it
   - loop failed                                                 -> resume it, at most 3 times in 24 hours
   - loop waiting (no unused rows / low disk / old scripts)      -> resume it once experiments/loop.yaml has changed or
-                                                                   staged scripts were installed, or 6 hours later
+                                                                   staged scripts were installed, or 6 hours later; a
+                                                                   round held before training (loop.yaml
+                                                                   hold_before_train, the Training page's "Pause after
+                                                                   this round") waits for loop.yaml to change only
   - loop paused by training's memory cut-out (anneal/mem_guard): resume it, from the last checkpoint, once the trip is
                                                                    5 minutes old and Windows has 12 GiB free again; at
                                                                    most twice from the same checkpoint (a third trip
                                                                    there stays paused for a look) and 6 times a day
 Anything paused or stopped by a person is left alone, and nothing happens while another run holds the GPU.
+results/watchdog/OFF (the Training page's watchdog switch) turns all of it off: each run only logs that it is off.
 The memory cut-out resume is my call of 26 Nov 2026 ("ok so restart it when it triggered"): the cut-out ends training
 before Windows runs out of memory, and training then carries on from its last checkpoint without me. Training resumed
 from a checkpoint goes through the same rows in the same order, so what the model learns does not change.
@@ -35,6 +39,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from operator import gt
 from operator import ge, lt
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -50,6 +55,8 @@ MEM_SAME_CHECKPOINT_MAX = 2  # resumes from one checkpoint; a trip after that le
 MEM_RESUMES_PER_DAY = 6
 WAIT_RECHECK_S = 6 * 3600
 BUSY = ("starting", "running", "pausing", "stopping")
+OFF_FLAG = "OFF"  # results/watchdog/OFF, written and removed by the Training page's watchdog switch
+HELD = "hold_before_train"  # in the loop's waiting detail: a round held before training on purpose
 # script -> the first run's last stage that runs it (scripts/first_run.py STAGES)
 STAGED_AFTER = (("prepare_dataset.py", "generate"), ("train_longrun.py", "train"))
 
@@ -228,7 +235,8 @@ def decide(training, now, st, first_status, loop_status, gate_exists, config_mti
     said = (loop_status or {}).get("state")
     if said == "waiting":
         changed = config_mtime and config_mtime > float((loop_status or {}).get("config_mtime") or 0)
-        stale = now - float((loop_status or {}).get("updated") or 0) > WAIT_RECHECK_S
+        held = HELD in str((loop_status or {}).get("detail") or "")
+        stale = not held and gt(now - float((loop_status or {}).get("updated") or 0), WAIT_RECHECK_S)
         if changed or stale or scripts_installed:
             why = "loop.yaml changed" if changed else ("staged scripts were installed" if scripts_installed else
                                                       "6 hours passed")
@@ -241,6 +249,9 @@ def decide(training, now, st, first_status, loop_status, gate_exists, config_mti
 
 def check(dry_run=False):
     """One look at the runs; at most one action."""
+    if os.path.exists(os.path.join(WD_DIR, OFF_FLAG)):
+        log("switched off on the Training page (results/watchdog/OFF): nothing done")
+        return
     try:
         installed = install_staged(ROOT, os.path.join(RESULTS, "first-run"), dry_run)
     except OSError as exc:

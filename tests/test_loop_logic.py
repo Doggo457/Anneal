@@ -610,6 +610,28 @@ def test_watchdog_decide():
     assert dec(both("finished"), ls=waiting, mt=600.0)[0] == "resume"
     assert dec(both("finished"), ls=dict(waiting, updated=now - 7 * 3600), mt=500.0)[0] == "resume"
     assert dec(both("finished"), ls={"state": "finished"})[0] is None
+    # a round held before training (the Training page's "Pause after this round") waits for loop.yaml to change only
+    held = dict(waiting, updated=now - 30 * 3600,
+                detail="round 8: holding before training (loop.yaml hold_before_train) while its learning rates are ...")
+    assert dec(both("finished"), ls=held, mt=500.0)[0] is None
+    assert dec(both("finished"), ls=held, mt=600.0)[0] == "resume"
+
+
+def test_watchdog_off_switch():
+    """results/watchdog/OFF (the Training page's switch) makes each check log that it is off and do nothing."""
+    saved = W.WD_DIR, W.api
+    calls = []
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            W.WD_DIR = os.path.join(d, "watchdog")
+            os.makedirs(W.WD_DIR)
+            open(os.path.join(W.WD_DIR, "OFF"), "w").write("off\n")
+            W.api = lambda *a, **k: calls.append(a) or {"ok": True}  # noqa: E731
+            W.check()
+            assert calls == []
+            assert "switched off" in open(os.path.join(W.WD_DIR, "watchdog.log")).read()
+    finally:
+        W.WD_DIR, W.api = saved
 
 
 def test_train_memory():
