@@ -36,9 +36,11 @@ pause_after_rejects_in_row: -1  # 0 = never pause; check-ins change the recipe i
                                 # round 7 (PC r008), so it restarts on the code with the build check (build_check below);
                                 # that code never pauses on a value under 0. Stays -1 until round 7's new setup is in
                                 # (10 Dec 2026, my call: the loop stops once round 6 is scored).
-build_check: {groups: [code], languages: [go, rust, cpp, java], workers: 4}   # 10 Dec 2026, my call after round 6's
-                           # Go drop on the coding test: fresh rows from the code sources whose answer is a whole Go,
-                           # Rust, C++ or Java program are built with the test's own compilers first (nothing is run).
+build_check: {groups: [code], languages: [go, rust, cpp, java, typescript], workers: 4}   # 10 Dec 2026, my call
+                           # after round 6's Go drop on the coding test: fresh rows from the code sources whose answer
+                           # is a whole Go, Rust, C++ or Java program are built with the test's own compilers first
+                           # (nothing is run); a whole TypeScript program is type-checked (tsc --noEmit, the test's
+                           # TypeScript package; added the same day, though the test itself doesn't type-check).
                            # One that fails to build (the compiler points at a line of it) is passed over and the next
                            # row stands in, so a round still gets its 1,000 fresh rows. Not checked: programs that need
                            # outside libraries or one platform's calls, snippets, other languages, and rows carried over
