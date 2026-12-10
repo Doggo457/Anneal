@@ -181,7 +181,7 @@ import evalplus_win as ew  # noqa: E402
 import first_run as fr  # noqa: E402
 import generate_traces as gt  # noqa: E402
 from anneal import evalsets as E  # noqa: E402
-from anneal import bfcl, cweval, llama, sandbox  # noqa: E402
+from anneal import bfcl, buildcheck, cweval, llama, sandbox  # noqa: E402
 from anneal.rowkeys import reasoning_text, row_key  # noqa: E402,F401  (shared with paraphrase_check.py)
 from anneal.runtime import RESULTS_DIR, Run  # noqa: E402
 
@@ -2127,6 +2127,9 @@ class Loop(fr.Controller):
         cap = int(cfg.get("stack_max_new_rows", 0) or 0)
         srcs = {s["name"]: s for s in cfg.get("sources") or []}
         index_cache = {}
+        # 10 Dec 2026: a fresh row from a build_check source whose whole program fails to build is passed over
+        check = buildcheck.BuildCheck.for_loop(os.path.join(self.dir, "build_check"), cfg["build_check"], self.log) \
+            if cfg.get("build_check") else None
 
         def index(name):
             if name not in index_cache:
@@ -2171,7 +2174,10 @@ class Loop(fr.Controller):
             slices, offsets, new_keys = {}, {}, set(used) | blocked  # blocked rows are skipped like used ones
             skipped = collections.Counter()
             for n, take in counts.items():
-                if n in orders:  # by reasoning length; the pool's offset stays where it is
+                if n in orders and take and check and check.covers(srcs.get(n)):  # the same, minus rows that fail
+                    idx = check.pick(n, os.path.join(POOLS, n, "train.jsonl"), orders[n], index(n)[0], take, new_keys)
+                    self.log(check.line(n))
+                elif n in orders:  # by reasoning length; the pool's offset stays where it is
                     keys = index(n)[0]
                     idx = []
                     for i in orders[n]:
@@ -2225,7 +2231,7 @@ class Loop(fr.Controller):
                 "stack_eligible": takes_stack(recipe), "stack_attempt": (stack["attempts"] + 1) if take_stack else 1,
                 "stack_rounds": (stack["rounds"] if take_stack else []) + [self.rnum],
                 "rows": n_new + n_rolled + sum(len(ix) for _, ix in lineage) + sum(len(ix) for _, ix in replay),
-                "best_round": best["round"], "train": tcfg}
+                "best_round": best["round"], "train": tcfg, "build_check": check.report() if check else None}
         self.save()  # offsets advance with the plan, so a crash never hands these rows to another round
         return self.mark_done("plan", plan)
 
@@ -3086,8 +3092,8 @@ def main():
             c.close_round(cfg)
             c.replan_round(cfg)
             c.rejudge_best(cfg)
-            pause_after = int(cfg.get("pause_after_rejects_in_row") or 0)
-            if pause_after and c.state["rejects_in_row"] >= pause_after:
+            pause_after = int(cfg.get("pause_after_rejects_in_row") or 0)  # under 0: no pause (it holds older code)
+            if operator.gt(pause_after, 0) and operator.ge(c.state["rejects_in_row"], pause_after):
                 raise Waiting(f"{c.state['rejects_in_row']} rejects in a row: paused for a new recipe")
             c.training_round(cfg)
             rounds_run += 1

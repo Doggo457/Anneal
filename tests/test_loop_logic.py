@@ -749,6 +749,7 @@ class World:
         self.served = []  # (stage, flags) for each server the loop started
         self.binaries = []  # (stage, llama-server binary or None for the default build) for the same servers
         self.converted = []  # the adapter folder of each GGUF convert
+        self.pool_answers = {}  # {pool name: {row index: assistant content}} in place of the usual one-word answer
 
     def model(self):
         lora = self.server.lora if self.server else None
@@ -805,9 +806,11 @@ class World:
             name = os.path.basename(out)
             n = {"tachibana4_v4pro": 720, "banaxi_v4pro": 20, "math_v4_aops": 120, "openswe_v4flash_12k": 60,
                  "tachibana4_v4pro_nopy_12k": 60, "banaxi_v4pro_nopy_12k": 60}[name]
+            answers = self.pool_answers.get(name) or {}
             E.write_jsonl(os.path.join(out, "train.jsonl"),
                           [{"messages": [{"role": "user", "content": f"{name} q{i}"},
-                                         {"role": "assistant", "content": f"<think>t</think> a{i}"}]} for i in range(n)])
+                                         {"role": "assistant", "content": answers.get(i, f"<think>t</think> a{i}")}]}
+                           for i in range(n)])
             E.write_jsonl(os.path.join(out, "val.jsonl"),
                           [{"messages": [{"role": "user", "content": f"{name} v{i}"},
                                          {"role": "assistant", "content": "<think>t</think> v"}]} for i in range(5)])
@@ -1062,6 +1065,80 @@ def setup_world(tmp):
             f"{os.sep}{r}{os.sep}" in path for r in EVALPLUS_WORSE)} for i in range(10)}}
     L.Run.capture_output = lambda self, name="run.log": None
     return w, cpath
+
+
+def test_build_check_plan():
+    """10 Dec 2026: with build_check on, a selecting code source's fresh rows whose whole program fails to build are
+    passed over and the next rows stand in, so the round's fresh rows are as many as without the check; they are not
+    marked used, are passed over again next round from the cached verdict (no second build), and the plan records the
+    counts. A negative pause_after_rejects_in_row never pauses (it only holds the code from before the check)."""
+    from anneal import polyglot as P
+    import yaml
+    tmp = tempfile.mkdtemp(prefix="anneal-loop-test-")
+    saved_count = L.count_tokens
+    saved = dict(PASSING)
+    before = world_patches()
+    try:
+        w, cpath = setup_world(tmp)
+        w.pause_train_once = set()
+        tach = "tachibana4_v4pro"
+        go_ok = 'package main\n\nimport "fmt"\n\nfunc main() {\n\tfmt.Println(1)\n}'
+        go_bad = go_ok.replace('"fmt"', '(\n\t"fmt"\n\t"os"\n)') + "\n// BROKEN"
+        go_mod = go_ok.replace('"fmt"', '(\n\t"fmt"\n\t"github.com/x/y"\n)')
+        cpp_bad = "#include <cstdio>\nint main() { undefined_fn(); } // BROKEN"
+        fence = lambda lang, code: f"<think>t</think>Here.\n\n```{lang}\n{code}\n```\n"  # noqa: E731
+        w.pool_answers[tach] = {1: fence("go", go_ok), 2: fence("go", go_bad), 3: fence("go", go_mod),
+                                7: fence("cpp", cpp_bad), 9: fence("rust", "fn main() { BROKEN }")}
+        L.count_tokens = lambda texts: [1000 - i for i in range(len(texts))]  # most reasoning first = pool order
+        built = []
+        fake, mine = P.judge, {go_ok, go_bad, go_mod, cpp_bad}
+
+        def judge(lang, code, cases, ex, tc, **k):
+            if code.strip() not in mine:
+                return fake(lang, code, cases, ex, tc, **k)  # the toolchain smoke check's programs
+            built.append(lang)
+            if "BROKEN" in code:
+                return P.Verdict(False, "compile_error", [], './main.go:4:2: "os" imported and not used' if lang == "go"
+                                 else "main.cpp:2:14: error: 'undefined_fn' was not declared in this scope", 0.1, 0.0)
+            return P.Verdict(True, "ok", [], "", 0.1, 0.0)
+        P.judge = judge  # in place of setup_world's fake judge (restore_polyglot puts the real one back)
+        cfg = L.load_config(cpath)
+        for s in cfg["sources"]:
+            if s["name"] == tach:
+                s["order"] = "think_desc"
+        cfg.update(score_first_run=False, pause_after_rejects_in_row=-1,
+                   build_check={"groups": ["code"], "languages": ["go", "cpp"], "workers": 2})
+        yaml.safe_dump(cfg, open(cpath, "w", encoding="utf-8"), sort_keys=False)
+        run_dir = os.path.join(tmp, "results", "loop")
+        done = lambda n, stage: json.load(open(os.path.join(run_dir, "rounds", f"r{n:03d}", "stages",  # noqa: E731
+                                                            f"{stage}.done.json")))
+        PASSING["r002"] = 18
+        PASSING["r003"] = 18
+        assert run_main(["--config", cpath, "--run-dir", run_dir, "--max-rounds", "2"]) == 0
+        plan2, plan3 = done(2, "plan"), done(3, "plan")   # round 2 was a reject: -1 did not pause round 3
+        got = plan2["slices"][tach]
+        assert got[:6] == [1, 3, 4, 6, 8, 9] and 2 not in got and 7 not in got, got[:10]
+        assert got == [i for i in range(720) if i not in (0, 5, 2, 7)][:len(got)] and len(got) == 89, len(got)  # its 89 fresh rows
+        s2 = plan2["build_check"][tach]
+        assert (s2["built"], s2["failed"], s2["not_judged"], s2["no_program"]) == (1, 2, 1, 87), s2
+        assert [d["lang"] for d in s2["dropped"]] == ["go", "cpp"] and "imported and not used" in s2["dropped"][0]["why"]
+        assert s2["not_judged_why"] == {"outside or local package github.com/x/y": 1}, s2
+        assert sorted(built) == ["cpp", "go", "go"], built  # rust is not in this build_check's languages
+        keys = L.think_index(os.path.join(L.POOLS, tach))[0]
+        used = L.Loop.used_keys(types.SimpleNamespace(dir=run_dir))
+        assert keys[2] not in used and keys[7] not in used and keys[1] in used
+        got3 = plan3["slices"][tach]
+        assert 2 not in got3 and 7 not in got3 and len(got3) == 89 and min(got3) > max(got)
+        assert plan3["build_check"][tach]["failed"] == 2 and len(built) == 3  # cached: nothing built again
+        assert os.path.exists(os.path.join(run_dir, "build_check", "checked.jsonl"))
+        assert all("build_check" in p and p["build_check"] is not None for p in (plan2, plan3))
+    finally:
+        L.count_tokens = saved_count
+        restore_world(before)
+        PASSING.clear()
+        PASSING.update(saved)
+        restore_polyglot()
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 def world_patches():
