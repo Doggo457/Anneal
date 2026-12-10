@@ -27,7 +27,7 @@ min_free_gb: 40            # 3 Dec 2026: was 60. Training only needs about 2 GB 
 valloss: true
 milestone_evalplus: true   # EvalPlus on rounds that pass the keep rule only; since 21 Oct 2026 a no-worse check against the
                            # base (rules.evalplus_guard), not a measure of gain
-pause_after_rejects_in_row: 0   # 0 = never pause; check-ins change the recipe instead (1 from 28 Oct 2026 until round 3's change was in, so the loop held after round 2)
+pause_after_rejects_in_row: -1  # 0 = never pause; check-ins change the recipe instead (1 from 28 Oct 2026 until round 3's change was in, so the loop held after round 2)
                                 # 1 again from 9 Nov 2026 while round 3's strength is checked (scripts/scale_curve.py): if round 3 is
                                 # rejected the loop waits before planning round 4 (PC r005); back to 0 after the check
                                 # 0 again from 10 Nov 2026: round 3 was kept against the base, so that wait is not needed,
@@ -35,8 +35,8 @@ pause_after_rejects_in_row: 0   # 0 = never pause; check-ins change the recipe i
                                 # -1 from 10 Dec 2026, my build-check call: the running loop waits once before planning
                                 # round 7 (PC r008), so it restarts on the code with the build check (build_check below);
                                 # that code never pauses on a value under 0. Stays -1 until round 7's new setup is in
-                                # (10 Dec 2026, my call: the loop stops once round 6 is scored). 0 again from 10 Dec
-                                # 2026 with round 7's recipe (weak-areas-r7) in.
+                                # (10 Dec 2026, my call: the loop stops once round 6 is scored), and until the loop that
+                                # is running round 6 has stopped (its code reads 0 as "don't pause"); back to 0 then.
 build_check: {groups: [code], languages: [go, rust, cpp, java, typescript], workers: 4}   # 10 Dec 2026, my call
                            # after round 6's Go drop on the coding test: fresh rows from the code sources whose answer
                            # is a whole Go, Rust, C++ or Java program are built with the test's own compilers first
