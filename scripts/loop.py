@@ -1642,17 +1642,30 @@ class Loop(fr.Controller):
         best's rows again under the replay rules now in loop.yaml (replay_all: every row the best was built from). Its
         plan, data and training so far are set aside (renamed .stale-TIME, never deleted), so it builds its data and
         trains again from the start. Once (state["replanned"]); resumable: the old plan is set aside and recorded
-        before any rows are drawn, and the draw is never repeated."""
+        before any rows are drawn, and the draw is never repeated. init_round: M (10 Dec 2026) trains it from kept round
+        M's adapter instead of the best's (same rows: the best's rows replayed plus its own fresh rows); the best and
+        how the round is judged stay as they are."""
         rp = cfg.get("replan_round")
         if not rp:
             return
         n = int(rp["round"])
         extra = int(rp.get("extra_fresh_rows") or 0)
+        init_round = rp.get("init_round")
         done_log = self.state.setdefault("replanned", {})
         entry = done_log.get(str(n))
         rec = next((r for r in self.state["rounds"] if r["round"] == n), None)
         if (entry and entry.get("phase") != "drawing") or rec is None or rec.get("status") != "running":
             return
+        init_fields = {}
+        if init_round is not None:  # checked before anything is set aside
+            m = int(init_round)
+            mrec = next((r for r in self.state["rounds"] if r["round"] == m), None)
+            ad = os.path.join(self.dir, "rounds", f"r{m:03d}", "train", "adapter")
+            if mrec is None or mrec.get("status") not in ("kept", "passed") or not os.path.isdir(ad):
+                raise Waiting(f"loop.yaml replan_round: round {n} can't train from round {m}'s adapter: round {m} is "
+                              f"{(mrec or {}).get('status') or 'not on record'} and its adapter "
+                              f"{'is there' if os.path.isdir(ad) else 'is missing'} ({ad})")
+            init_fields = {"init_adapter": ad, "init_round": m}
         saved = self.rnum, self.rdir
         self.enter_round(n)
         try:
@@ -1721,7 +1734,7 @@ class Loop(fr.Controller):
                 replay = pick_replay(pool, replay_count(cfg, plan["recipe"], pool, n_new), n)
                 rows = n_new + sum(len(ix) for _, ix in plan.get("lineage") or []) + sum(len(ix) for _, ix in replay)
                 new = dict({k: v for k, v in plan.items() if k != "finished"}, slices=slices, replay=replay,
-                           replay_dropped=dropped, rows=rows,
+                           replay_dropped=dropped, rows=rows, **init_fields,
                            replanned={"time": time.strftime("%Y-%m-%d %H:%M:%S"), "note": str(rp.get("note") or "").strip(),
                                       "rows_before": plan.get("rows"), "fresh_added": added,
                                       "replay_before": sum(len(ix) for _, ix in plan.get("replay") or []),
@@ -1735,10 +1748,15 @@ class Loop(fr.Controller):
                                 "set_aside": r["set_aside"]}
             rec["rows"] = new["rows"]
             self.save()
+            if new.get("init_round") is not None:
+                done_log[str(n)]["init_round"] = new["init_round"]
+                self.save()
             self.log(f"loop.yaml replan_round: round {n} planned again: {n_fresh} fresh rows ("
                      f"{sum(r['fresh_added'].values())} added: {r['fresh_added']}), {n_replay} of the best's (round "
                      f"{best['round']}) rows replayed, {new['rows']} rows in all (was {r['rows_before']}); its plan, "
-                     f"data and training so far set aside ({r['set_aside']})" + (f" ({r['note']})" if r["note"] else ""))
+                     f"data and training so far set aside ({r['set_aside']})"
+                     + (f"; it trains from round {new['init_round']}'s adapter" if new.get("init_round") is not None
+                        else "") + (f" ({r['note']})" if r["note"] else ""))
         finally:
             self.rnum, self.rdir = saved
 
@@ -2949,6 +2967,7 @@ class Loop(fr.Controller):
                                   "lineage": (plan["lineage"] if plan["init"] == "base_lineage" else best["lineage"])
                                   + new_rows,
                                   "lora_shape": lora_shape(plan["train"]), "init": plan["init"],
+                                  **({"init_round": plan["init_round"]} if plan.get("init_round") is not None else {}),
                                   "train_shape": {k: plan["train"][k] for k in SHAPE_KEYS if plan["train"].get(k) is not None},
                                   "recipe": plan["recipe"]["id"],
                                   **{h["key"]: (self.done(h["stage"]) or {}).get("own") for h in HELDOUT.values()}}

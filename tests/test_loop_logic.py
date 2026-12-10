@@ -4557,3 +4557,65 @@ def _replay_all_and_replan_round(tmp):
     yaml.safe_dump(cfg, open(cpath, "w", encoding="utf-8"), sort_keys=False)
     run_main(args)
     assert done(3, "plan") == plan3_now and list(state()["replanned"]) == ["3"]
+
+
+def test_replan_round_init_round():
+    """10 Dec 2026 (loop.yaml replan_round init_round), my call "it should be trained from round 4 not 6": a round paused
+    in training is planned again on the same rows (the best's rows replayed plus its own fresh rows) but trains from
+    another kept round's adapter, from the start; the best stays the best. A round that isn't kept, or has no adapter,
+    waits with nothing set aside."""
+    tmp = tempfile.mkdtemp(prefix="anneal-loop-test-")
+    before = world_patches()
+    try:
+        _replan_round_init_round(tmp)
+    finally:
+        restore_world(before)
+        restore_polyglot()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _replan_round_init_round(tmp):
+    import yaml
+    w, cpath = setup_world(tmp)  # r003 pauses once in training
+    run_dir = os.path.join(tmp, "results", "loop")
+    args = ["--config", cpath, "--run-dir", run_dir, "--max-rounds", "2"]
+    rd = lambda n: os.path.join(run_dir, "rounds", f"r{n:03d}")  # noqa: E731
+    done = lambda n, stage: json.load(open(os.path.join(rd(n), "stages", f"{stage}.done.json")))  # noqa: E731
+    state = lambda: json.load(open(os.path.join(run_dir, "state.json")))  # noqa: E731
+    flat = lambda parts: sorted((n, i) for n, ix in parts for i in ix)  # noqa: E731
+    assert run_main(args) == 0
+    st0 = state()
+    assert [r["status"] for r in st0["rounds"]] == ["reference", "record", "kept", "running"], st0["rounds"]
+    plan3 = done(3, "plan")
+    assert plan3["init_adapter"].replace("\\", "/").endswith("r002/train/adapter")
+    # round 1 is not kept: it waits, nothing set aside
+    cfg = L.load_config(cpath)
+    cfg.update(replay_all=True, replan_round={"round": 3, "init_round": 1, "note": "my call: from round 1"})
+    yaml.safe_dump(cfg, open(cpath, "w", encoding="utf-8"), sort_keys=False)
+    run_main(args)
+    status = json.load(open(os.path.join(run_dir, "status.json")))
+    assert status["state"] == "waiting" and "round 1's adapter" in json.dumps(status), status
+    assert done(3, "plan") == plan3 and "3" not in (state().get("replanned") or {})
+    assert os.path.isdir(os.path.join(rd(3), "train", "checkpoints", "checkpoint-10"))
+    # round 1 kept with an adapter (as round 4 is on the PC): r003 trains from it, on the same rows, from the start
+    st = state()
+    for r in st["rounds"]:
+        if r["round"] == 1:
+            r["status"] = "kept"
+    json.dump(st, open(os.path.join(run_dir, "state.json"), "w"))
+    os.makedirs(os.path.join(rd(1), "train", "adapter"), exist_ok=True)
+    assert run_main(args) == 0, open(os.path.join(run_dir, "status.json")).read()
+    st = state()
+    p3 = done(3, "plan")
+    assert p3["init_round"] == 1 and p3["init_adapter"].replace("\\", "/").endswith("r001/train/adapter"), p3
+    assert p3["slices"] == plan3["slices"] and flat(p3["replay"]) == flat(st0["best"]["lineage"])
+    assert p3["best_round"] == 2 and p3["init"] == "best" and st["replanned"]["3"]["init_round"] == 1
+    tag = p3["replanned"]["set_aside"]
+    assert os.path.isdir(os.path.join(rd(3), f"train{tag}", "checkpoints", "checkpoint-10"))
+    assert not os.path.isdir(os.path.join(rd(3), "train", "checkpoints", "checkpoint-10"))
+    y3 = yaml.safe_load(open(os.path.join(rd(3), "train.yaml")))
+    assert y3["init_adapter"].endswith("r001/train/adapter"), y3
+    r3 = [r for r in st["rounds"] if r["round"] == 3][0]
+    assert r3["status"] in ("kept", "rejected", "passed"), r3
+    assert st["best"]["round"] != 3 or st["best"]["init_round"] == 1, st["best"]
+    assert r3["status"] == "kept" or st["best"]["round"] != 3

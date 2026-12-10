@@ -51,7 +51,7 @@ prototype_rounds: [2]      # 27 Oct 2026: round 2, the first training round, is 
                            # answers the whole gate (no early look), runs every check (BFCL, CWEval, EvalPlus) whatever
                            # the keep rule says, and a reject keeps its adapter, checkpoints and GGUF. The keep rule still
                            # decides what the next round continues from.
-hold_before_train: []      # a listed round waits once its data is built (no train stage yet), for training outside
+hold_before_train: [8]     # a listed round waits once its data is built (no train stage yet), for training outside
                            # the loop (scripts/strength_sweep.py). Round 3 waited here 30 Oct-1 Nov 2026 for three
                            # learning rates; dropped 1 Nov: rounds train as usual and are used at adapter_scale.
                            # [5] from 9 Nov 2026: if round 3 (PC r004) is kept, round 4 (r005) waits here while round
@@ -61,6 +61,8 @@ hold_before_train: []      # a listed round waits once its data is built (no tra
                            # Kept while round 7's new recipe (weak-areas-r7) goes in: round 7 plans and builds its data,
                            # then waits here so its tier counts can be checked before it trains.
                            # Back to [] on 10 Dec 2026 once round 7's counts were checked: round 7 trains.
+                           # [8] again from 10 Dec 2026 (16:1x UTC), my call: I cancelled round 7 after 13 of its
+                           # steps; it waits here until I say go (it then trains from round 4's adapter: replan_round).
 adapter_scale: 0.25        # 1 Nov 2026: every test uses a round's adapter at 0.25 strength (lora_alpha x 0.25), from
                            # the strength curve on round 2 (research/strength/curve.md: 42 of 60 gate problems at 0.25
                            # against 40 for the base and 33 at full strength; BFCL 96, 92 and 72 of 150). Training
@@ -158,7 +160,12 @@ close_round: {round: 6, note: "My call on 23 Nov 2026: round 5 (retrained from t
 # close_round (23 Nov 2026, once): round 5 (r006), kept against the base on par on 21 Nov and stopped by the driver
 # change before EvalPlus, ends as passed where it stands: round 4 (r005) stays the best, its files stay, one more
 # reject in a row; it had no fresh rows, so nothing rolls forward.
-replan_round: {round: 7, extra_fresh_rows: 3000, note: "My call on 24 Nov 2026: round 6 trains on all of round 4's rows plus 4,000 fresh rows (its 1,000 and 3,000 more, a one-off big-data round), not 1,000 fresh plus 250 replayed."}
+replan_round: {round: 8, init_round: 5, note: "My call on 10 Dec 2026: round 7 trains from round 4's adapter, not round 6's, on the same rows (all of round 6's rows plus the 3,000 weak-area rows)."}
+# replan_round (10 Dec 2026, once): round 7 (r008) started from round 6's adapter and I cancelled it at step 13. It keeps
+# its 3,000 fresh rows, takes every row of the best (round 6) again, and trains from round 4's (r005) adapter from the
+# start (init_round 5; its first plan, data and training renamed .stale-TIME). The best stays round 6 and round 7 is
+# judged against it as usual. It still waits at hold_before_train [8] until I say go.
+# Earlier: round 7 here (24 Nov 2026): round 6 kept its 1,000 fresh rows and drew 3,000 more, with all of round 4's rows.
 # replan_round (24 Nov 2026, once): round 6 (r007) started on 23 Nov on 1,000 fresh rows plus 250 of round 4's rows. It
 # keeps its 1,000 fresh rows, draws 3,000 more at the usual mix and rules (round 6 only; later rounds take 1,000), takes
 # every row round 4 was built from (replay_all), and trains again from round 4's adapter from the start (its first plan,
