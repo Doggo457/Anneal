@@ -388,6 +388,28 @@ sources:
 #     configured mix), on whatever is left (rows rolled forward + the last fresh rows, min_rows of them), before waiting
 #   A kept recipe's LoRA shape carries on into later rounds, so they continue that adapter.
 recipes:
+  - id: weak-areas-r7
+    note: "My round 7 call (10 Dec 2026, 'all of round 6s rows plus 3000 in places we are weak in try to fix the GO code
+      ones as it was scoring fine as base'): continue round 6's adapter (PC r007) on every row round 6 trained on
+      (replay_all) plus 3,000 fresh rows picked for the model's weak spots, tier by tier, each in full before the
+      next: every usable Go answer, then 600 GLM-5.3 terminal steps that fix a failed build, then Rust and
+      TypeScript, JavaScript, Java and C++ answers. Go comes first rather than being the biggest share: only about
+      375 usable Go rows are left. No fresh bug-fix rows and nothing that writes Python. The build check passes over
+      whole programs that don't build (research/round7/round7-recipe-2026-12-10.md)."
+    init: best
+    rows: 3000
+    roll_forward: false
+    needs_best: 7
+    needs_best_why: "round 6 (PC r007) is not the best, so round 7 would carry another round's rows; ask me first"
+    tiers:
+      - {label: go tachibana4, source: tachibana4_v4pro_nopy_12k, answer_langs: [go]}
+      - {label: go tachibana4 with-python pool, source: tachibana4_v4pro, answer_langs: [go], drop_answer_langs: [python]}
+      - {label: go banaxi, source: banaxi_v4pro_nopy_12k, answer_langs: [go]}
+      - {label: build-and-fix steps, source: glm53_all_nopy_12k, steps: compile_fix, rows: 600, top_up: true}
+      - {label: rust and typescript, source: tachibana4_v4pro_nopy_12k, answer_langs: [rust, typescript]}
+      - {label: javascript, source: tachibana4_v4pro_nopy_12k, answer_langs: [javascript]}
+      - {label: java, source: tachibana4_v4pro_nopy_12k, answer_langs: [java]}
+      - {label: cpp, source: tachibana4_v4pro_nopy_12k, answer_langs: [cpp]}
   - id: r002-x0.25
     note: "round 2's adapter (the prototype, rejected at full strength) at 0.25 strength, with no training: the whole
       keep test against the base. Kept, it is the best and its rows its lineage, and the next round continues it with

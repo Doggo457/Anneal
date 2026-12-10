@@ -1014,6 +1014,7 @@ def setup_world(tmp):
     cfg["hold_before_train"] = []  # test_hold_before_train covers the hold
     cfg["adapter_scale"] = 1.0  # full strength here; test_adapter_scale_and_adopt covers a scaled adapter
     cfg["recipes"] = [r for r in cfg["recipes"] if r.get("adopt_round") is None]  # the same
+    cfg["recipes"] = [r for r in cfg["recipes"] if not r.get("tiers")]  # test_tier_plan covers a tiered recipe
     cfg["rules"]["par_rule"] = False  # the keep-if-better rule here; test_par_rule_and_base_reference covers on par
     cfg["compare_to"] = "best"  # the same
     cfg["second_pass"] = "kept"  # a confirm pass for every kept round here; test_second_pass_only_when_worse covers worse
@@ -1160,6 +1161,102 @@ def test_build_check_plan():
         PASSING.clear()
         PASSING.update(saved)
         restore_polyglot()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_compile_fix_steps():
+    """10 Dec 2026, round 7's tiers: a compile-and-fix step is one whose previous message shows a compiler error and
+    whose reply runs a build command; Go first, then Rust, Java, C/C++, TypeScript, the source's order within each."""
+    def step(output, keys):
+        return {"messages": [{"role": "user", "content": "task"}, {"role": "assistant", "content": "<think>r</think>{}"},
+                             {"role": "user", "content": output},
+                             {"role": "assistant", "content": "<think>fix it</think>" + json.dumps(
+                                 {"analysis": "a", "commands": [{"keystrokes": keys + "\n"}]})}]}
+    go = step("./main.go:5:2: \"os\" imported and not used", "go build ./...")
+    rust = step("error[E0425]: cannot find value `x` in this scope", "cargo build")
+    java = step("Main.java:3: error: cannot find symbol", "javac Main.java")
+    cpp = step("main.cpp:2:5: error: 'foo' was not declared", "g++ -O2 -o main main.cpp")
+    ts = step("index.ts(1,7): error TS2588: Cannot assign to 'x' because it is a constant.", "npx tsc --noEmit")
+    assert [L.compile_fix_lang(r) for r in (go, rust, java, cpp, ts)] == ["go", "rust", "java", "cpp", "typescript"]
+    assert L.compile_fix_lang(step("all tests passed", "go test ./...")) is None  # no error before it
+    assert L.compile_fix_lang(step("main.go:3: undefined: foo", "cat main.go")) is None  # no build command
+    assert L.compile_fix_lang(step("error: x", "echo gccgo")) is None and L.compile_fix_lang({"messages": []}) is None
+    feats = {i: (L.answer_langs(r), L.compile_fix_lang(r)) for i, r in enumerate([ts, cpp, go, java, rust, go])}
+    tier = {"source": "glm", "steps": "compile_fix"}
+    assert L.tier_candidates(tier, [0, 1, 2, 3, 4, 5], feats) == [2, 5, 4, 3, 1, 0]
+    code = {0: (frozenset({"go"}), None), 1: (frozenset({"go", "python"}), None), 2: (frozenset({"rust"}), None),
+            3: (frozenset(), None)}
+    assert L.tier_candidates({"source": "t", "answer_langs": ["go"], "drop_answer_langs": ["python"]},
+                             [3, 2, 1, 0], code) == [0]
+    assert L.answer_langs({"messages": [{"role": "user", "content": "q"}, {"role": "assistant", "content":
+                                         "<think>t</think>```go\npackage main\n```\n```ts\nlet x = 1\n```"}]}) == \
+        frozenset({"go", "typescript"})
+
+
+def test_tier_plan():
+    """10 Dec 2026, my round 7 call: a recipe with tiers draws its fresh rows tier by tier, each in full before the
+    next, until its rows are reached; a tier on a pool that isn't usable is skipped; a short tier with top_up is
+    filled from the rest of its source; the build check still applies, and the plan records each tier. A recipe with
+    needs_best waits when the best is another round."""
+    import yaml
+    tmp = tempfile.mkdtemp(prefix="anneal-loop-test-")
+    saved_count = L.count_tokens
+    before = world_patches()
+    try:
+        w, cpath = setup_world(tmp)
+        tach = "tachibana4_v4pro"
+        fence = lambda lang, code: f"<think>t</think>Here.\n\n```{lang}\n{code}\n```\n"  # noqa: E731
+        w.pool_answers[tach] = {10: fence("go", "x := 1"), 20: fence("golang", "y := 2"), 30: fence("go", "z := 3"),
+                                11: fence("rust", "let a = 1;"), 12: fence("ts", "let b = 1"),
+                                13: fence("typescript", "let c = 1"), 14: fence("js", "let d = 1"),
+                                15: fence("javascript", "let e = 1"), 16: fence("java", "int f = 1;"),
+                                17: fence("cpp", "int g = 1;"), 40: fence("python", "h = 1")}
+        L.count_tokens = lambda texts: [1000 - i for i in range(len(texts))]  # most reasoning first = pool order
+        cfg = L.load_config(cpath)
+        for s in cfg["sources"]:
+            if s["name"] == tach:
+                s["order"] = "think_desc"
+        tiers = [{"source": tach, "answer_langs": ["go"], "label": "go"},
+                 {"source": "glm53_all_nopy_12k", "steps": "compile_fix", "label": "glm"},  # no usable pool here
+                 {"source": tach, "steps": "compile_fix", "rows": 2, "top_up": True, "label": "fix"},
+                 {"source": tach, "answer_langs": ["rust", "typescript"], "label": "rust-ts"},
+                 {"source": tach, "answer_langs": ["javascript"], "label": "js"},
+                 {"source": tach, "answer_langs": ["java"], "label": "java"},
+                 {"source": tach, "answer_langs": ["cpp"], "label": "cpp"}]
+        cfg["recipes"].insert(0, {"id": "weak-areas", "init": "best", "rows": 11, "roll_forward": False,
+                                  "tiers": tiers})
+        cfg["min_rows_per_round"] = 5
+        yaml.safe_dump(cfg, open(cpath, "w", encoding="utf-8"), sort_keys=False)
+        run_dir = os.path.join(tmp, "results", "loop")
+        assert run_main(["--config", cpath, "--run-dir", run_dir, "--max-rounds", "1"]) == 0
+        plan = json.load(open(os.path.join(run_dir, "rounds", "r002", "stages", "plan.done.json")))
+        assert plan["recipe"]["id"] == "weak-areas"
+        assert plan["slices"] == {tach: [10, 20, 30, 1, 2, 11, 12, 13, 14, 15, 16]}, plan["slices"]
+        got = {t["label"]: (t["matched"], t["took"]) for t in plan["tiers"]}
+        assert got == {"go": (3, 3), "glm": (0, 0), "fix": (0, 2), "rust-ts": (3, 3), "js": (2, 2), "java": (1, 1)}, got
+        assert [t["label"] for t in plan["tiers"]][:2] == ["go", "glm"] and plan["tiers"][1]["skipped"]
+        assert plan["tiers"][2]["topped_up"] == 2
+        assert "go" in plan["build_check"] and "fix top-up" in plan["build_check"]  # checked per tier
+        data = json.load(open(os.path.join(run_dir, "rounds", "r002", "stages", "data.done.json")))
+        assert data["train_rows"] == plan["rows"], (data["train_rows"], plan["rows"])
+        # needs_best: a recipe meant to continue another round waits instead of training from the wrong adapter
+        tmp2 = tempfile.mkdtemp(prefix="anneal-loop-test-")
+        try:
+            w2, cpath2 = setup_world(tmp2)
+            cfg2 = L.load_config(cpath2)
+            cfg2["recipes"].insert(0, {"id": "weak-areas", "init": "best", "rows": 11, "roll_forward": False,
+                                       "needs_best": 7, "needs_best_why": "ask me first", "tiers": tiers[:1]})
+            yaml.safe_dump(cfg2, open(cpath2, "w", encoding="utf-8"), sort_keys=False)
+            run2 = os.path.join(tmp2, "results", "loop")
+            assert run_main(["--config", cpath2, "--run-dir", run2, "--max-rounds", "1"]) == 0
+            st = json.load(open(os.path.join(run2, "status.json")))
+            assert st["state"] == "waiting" and "meant to continue round 7" in st["detail"] and "ask me first" in \
+                st["detail"], st
+        finally:
+            shutil.rmtree(tmp2, ignore_errors=True)
+    finally:
+        L.count_tokens = saved_count
+        restore_world(before)
         shutil.rmtree(tmp, ignore_errors=True)
 
 

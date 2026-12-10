@@ -168,6 +168,7 @@ import math
 import operator
 import os
 import random
+import re
 import shutil
 import sys
 import time
@@ -183,6 +184,7 @@ import generate_traces as gt  # noqa: E402
 from anneal import evalsets as E  # noqa: E402
 from anneal import bfcl, buildcheck, cweval, llama, sandbox  # noqa: E402
 from anneal.rowkeys import reasoning_text, row_key  # noqa: E402,F401  (shared with paraphrase_check.py)
+from anneal.rowkeys import answer_text, fence_languages  # noqa: E402
 from anneal.runtime import RESULTS_DIR, Run  # noqa: E402
 
 PY = sys.executable
@@ -352,6 +354,91 @@ def ranked_rows(src, keys, tokens):
     elif order != "pool":
         raise RuntimeError(f"source {src['name']}: unknown order {order!r} (pool or think_desc)")
     return idx
+
+
+# Tiered recipes (10 Dec 2026, my round 7 call: "all of round 6s rows plus 3000 in places we are weak in try to fix the
+# GO code ones"): a recipe with `tiers` draws its fresh rows tier by tier, each in full before the next, until its
+# rows are reached, instead of splitting them by the sources' shares. A tier names a selecting source and which of its
+# unused rows count: answer_langs (the trained answer has a code block in one of these languages), drop_answer_langs
+# (none in these), steps: compile_fix (the output just before the step shows a compiler error and the step runs a
+# build command; Go first, then Rust, Java, C/C++ and TypeScript, pool order within each), rows (at most this many)
+# and top_up (fill a short tier with the source's other rows, in its order). The build check applies as usual.
+BUILD_COMMANDS = (("go", re.compile(r"\bgo\s+(?:build|run|test|vet)\b")),
+                  ("rust", re.compile(r"\bcargo\s+(?:build|run|test|check)\b|\brustc\b")),
+                  ("java", re.compile(r"\bjavac\b|\bmvn\b|\bgradlew?\b")),
+                  ("cpp", re.compile(r"(?:^|[\s;&|(\"'])(?:g\+\+|gcc|clang\+\+|clang)(?=[\s\"']|\\n|$)", re.M)),
+                  ("typescript", re.compile(r"\b(?:npx\s+)?tsc\b")))
+COMPILE_ERROR = re.compile(r"undefined:|declared and not used|imported and not used|cannot find symbol|error\[E\d"
+                           r"|error TS\d|error:")
+TIER_KEYS = ("source", "label", "answer_langs", "drop_answer_langs", "steps", "rows", "top_up", "note")
+
+
+def message_text(content):
+    """A message's content as plain text: a string as it is, a list of parts as their text joined."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(p.get("text", "") if isinstance(p, dict) else str(p) for p in content)
+    return "" if content is None else str(content)
+
+
+def answer_langs(row):
+    """The languages of the code blocks in the answer of the turn a row trains (its last assistant message)."""
+    for m in reversed(row.get("messages") or []):
+        if m.get("role") == "assistant":
+            return frozenset(fence_languages(answer_text(message_text(m.get("content")))))
+    return frozenset()
+
+
+def compile_fix_lang(row):
+    """The build command's language when a row is a compile-and-fix step: the message just before the turn it trains
+    shows a compiler error and that turn runs a build command (BUILD_COMMANDS, first match in their order). None
+    otherwise."""
+    msgs = row.get("messages") or []
+    if operator.lt(len(msgs), 2) or msgs[-1].get("role") != "assistant":
+        return None
+    last = msgs[-1]
+    reply = answer_text(message_text(last.get("content"))) + json.dumps(last.get("tool_calls") or [])
+    lang = next((name for name, rx in BUILD_COMMANDS if rx.search(reply)), None)
+    if lang is None or not COMPILE_ERROR.search(message_text(msgs[-2].get("content"))):
+        return None
+    return lang
+
+
+def tier_features(path, wanted):
+    """{row index: (answer languages, compile-and-fix language or None)} for the rows of a pool at `wanted`."""
+    out = {}
+    with open(path, encoding="utf-8") as fh:
+        idx = 0
+        for line in fh:
+            if not line.strip():
+                continue
+            if idx in wanted:
+                row = json.loads(line)
+                out[idx] = (answer_langs(row), compile_fix_lang(row))
+            idx += 1
+    return out
+
+
+def tier_candidates(tier, order, feats):
+    """The rows of `order` (a source's unused rows, in its order) that a tier counts, in the order it takes them."""
+    want = set(tier.get("answer_langs") or [])
+    drop = set(tier.get("drop_answer_langs") or [])
+    steps = tier.get("steps")
+    if steps not in (None, "compile_fix"):
+        raise RuntimeError(f"tier {tier.get('label') or tier.get('source')}: unknown steps {steps!r} (compile_fix)")
+    out = []
+    for i in order:
+        f = feats.get(i)
+        if f is None or (want and not f[0] & want) or (drop and f[0] & drop):
+            continue
+        if steps == "compile_fix" and f[1] is None:
+            continue
+        out.append(i)
+    if steps == "compile_fix":
+        rank = {name: k for k, (name, _) in enumerate(BUILD_COMMANDS)}
+        out.sort(key=lambda i: rank[feats[i][1]])  # stable: the source's order within each language
+    return out
 
 
 def filter_rolled(rolled, srcs, index):
@@ -2149,6 +2236,9 @@ class Loop(fr.Controller):
         short = False  # the pools can't fill a round: try a when_pools_short recipe before waiting
         while True:
             recipe = pick_recipe(cfg, self.state, short)
+            if recipe.get("needs_best") is not None and best.get("round") != int(recipe["needs_best"]):
+                raise Waiting(f"recipe {recipe['id']} is meant to continue round {recipe['needs_best']}, but the best is "
+                              f"round {best.get('round')}: {recipe.get('needs_best_why') or 'check before it trains'}")
             tcfg = effective_train(cfg, recipe, best)
             init = choose_init(recipe, best, tcfg)
             take_stack = bool(stack) and takes_stack(recipe)
@@ -2156,7 +2246,7 @@ class Loop(fr.Controller):
             target = recipe_rows(cfg, recipe)
             if take_stack and cap:
                 target = min(target, cap - n_stack)
-            counts = plan_counts(cfg, recipe, count_state, count_rows, target)
+            counts = {} if recipe.get("tiers") else plan_counts(cfg, recipe, count_state, count_rows, target)
             why = None
             mix = recipe.get("mix")
             if recipe["id"] == "default":
@@ -2173,6 +2263,9 @@ class Loop(fr.Controller):
                 continue
             slices, offsets, new_keys = {}, {}, set(used) | blocked  # blocked rows are skipped like used ones
             skipped = collections.Counter()
+            tiers = None
+            if recipe.get("tiers"):  # 10 Dec 2026: tier by tier, each in full before the next
+                slices, tiers = self.tier_slices(recipe, srcs, orders, index, check, new_keys, target)
             for n, take in counts.items():
                 if n in orders and take and check and check.covers(srcs.get(n)):  # the same, minus rows that fail
                     idx = check.pick(n, os.path.join(POOLS, n, "train.jsonl"), orders[n], index(n)[0], take, new_keys)
@@ -2231,9 +2324,65 @@ class Loop(fr.Controller):
                 "stack_eligible": takes_stack(recipe), "stack_attempt": (stack["attempts"] + 1) if take_stack else 1,
                 "stack_rounds": (stack["rounds"] if take_stack else []) + [self.rnum],
                 "rows": n_new + n_rolled + sum(len(ix) for _, ix in lineage) + sum(len(ix) for _, ix in replay),
-                "best_round": best["round"], "train": tcfg, "build_check": check.report() if check else None}
+                "best_round": best["round"], "train": tcfg, "build_check": check.report() if check else None,
+                "tiers": tiers}
         self.save()  # offsets advance with the plan, so a crash never hands these rows to another round
         return self.mark_done("plan", plan)
+
+    def tier_slices(self, recipe, srcs, orders, index, check, new_keys, target):
+        """A tiered recipe's fresh rows (see BUILD_COMMANDS above): {source: row indices} and a record per tier. Tiers
+        are drawn in order, each in full (or up to its rows) before the next, until target rows; a tier whose source
+        has no usable selecting pool is skipped. Rows of a build_check source that fail to build are passed over."""
+        slices, report, left, feats = {}, [], int(target), {}
+        for k, t in enumerate(recipe["tiers"]):
+            n = t["source"]
+            label = t.get("label") or f"tier {k + 1} {n}"
+            bad = sorted(set(t) - set(TIER_KEYS))
+            if bad:
+                raise RuntimeError(f"recipe {recipe['id']} {label}: unknown keys {bad}")
+            if not operator.gt(left, 0):
+                break
+            if n not in orders:
+                self.log(f"{label}: pool {n} is not a usable selecting pool; skipped")
+                report.append({"label": label, "source": n, "matched": 0, "took": 0, "skipped": "no usable pool"})
+                continue
+            if n not in feats:
+                feats[n] = tier_features(os.path.join(POOLS, n, "train.jsonl"), set(orders[n]))
+            want = min(left, int(t["rows"])) if t.get("rows") else left
+            cand = tier_candidates(t, orders[n], feats[n])
+            keys = index(n)[0]
+            idx = self.tier_take(n, label, cand, keys, want, new_keys, check, srcs)
+            topped = 0
+            if t.get("top_up") and operator.lt(len(idx), want):
+                mine = set(idx)
+                more = self.tier_take(n, label + " top-up", [i for i in orders[n] if i not in mine], keys,
+                                      want - len(idx), new_keys, check, srcs)
+                topped, idx = len(more), idx + more
+            if idx:
+                slices.setdefault(n, []).extend(idx)
+            left -= len(idx)
+            langs = collections.Counter(feats[n][i][1] for i in idx if feats[n][i][1]) if t.get("steps") else {}
+            report.append({"label": label, "source": n, "matched": len(cand), "wanted": want, "took": len(idx),
+                           "topped_up": topped, "build_langs": dict(langs)})
+            self.log(f"{label}: {len(cand)} unused rows match, took {len(idx)} of {want}"
+                     + (f" ({topped} topped up from the rest of {n})" if topped else "")
+                     + (f"; build commands {dict(langs)}" if langs else ""))
+        return slices, report
+
+    def tier_take(self, n, label, cand, keys, take, new_keys, check, srcs):
+        """Up to take rows along cand not taken yet; through the build check when it covers the source."""
+        if check and check.covers(srcs.get(n)):
+            idx = check.pick(label, os.path.join(POOLS, n, "train.jsonl"), cand, keys, take, new_keys)
+            self.log(check.line(label))
+            return idx
+        out = []
+        for i in cand:
+            if not operator.lt(len(out), take):
+                break
+            if keys[i] not in new_keys:
+                new_keys.add(keys[i])
+                out.append(i)
+        return out
 
     def adopt_plan(self, cfg, recipe):
         """The plan of a recipe with adopt_round: N: round N's rows and settings, no new rows (nothing is taken from
