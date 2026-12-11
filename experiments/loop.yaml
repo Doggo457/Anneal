@@ -147,7 +147,10 @@ driver_back: {driver: "32.0.32015.7029"}
 # back to 32.0.32015.7029 (Adrenalin 26.10.1), the driver the base's and round 4's scores came from. The move to
 # 32.0.32029.2010 (new_driver, 23 Nov) is undone before anything was answered on it: round 6 (r007) is tested against the
 # base's and round 4's own answers, with nothing answered again. Any other driver change makes the loop wait.
-train_memory: {ce_target_gb: 1, mem_guard_gpu_gib: 48}
+train_memory: {ce_target_gb: 0.5, mem_guard_gpu_gib: 48, tiled_mlp: true}
+# 11 Dec 2026, the longer row cap: 0.5 GB loss pieces and Unsloth's tiled MLP (the MLP layers worked out a slice
+# of the row at a time; 1.16x the step time at 12k in the row-cap test): where and when the
+# numbers are worked out changes, not the numbers. Before: {ce_target_gb: 1, mem_guard_gpu_gib: 48}.
 # train_memory (26 Nov 2026): memory-only training settings for every round, on top of its plan (scripts/loop.py
 # MEMORY_ONLY). Round 6 hit the 42 GiB GPU cut-out twice at step 45 on the same 11,946-token row, so the fused
 # cross-entropy works out the loss in 1 GB pieces of the sequence instead of 2 GB: the same per-token sums in more,
@@ -165,7 +168,9 @@ set_best: {round: 5, from_round: 7, expect_sha: 92bcc003346ab644, note: "My call
 # the best again in place of round 6 (r007), with round 4's record as it was before round 6 became the best (its 3,000
 # rows; expect_sha checks it); round 6 is passed and its files stay. Run on the PC with the loop stopped
 # (loop.py --set-best-only), so the Training page shows round 4 as the best before round 7 starts.
-replan_round: {round: 8, init_round: 5, replay_round: 7, note: "My call on 10 Dec 2026: round 7 trains from round 4's adapter, not round 6's, on the same rows (all of round 6's rows plus the 3,000 weak-area rows), and is judged against round 4, the best."}
+replan_round: {round: 8, init_round: 5, replay_round: 7, redraw: weak-areas-r7-long, note: "My calls on 10 and 11 Dec 2026: round 7 trains from round 4's adapter on all of round 6's rows plus 3,000 fresh rows drawn again at the 16k row cap (option A: no Python), and is judged against round 4, the best."}
+# redraw (11 Dec 2026, option A of the longer row cap): round 7's first 3,000 fresh rows (drawn at 12,288 and never
+# trained to the end) go back to the unused rows and its fresh rows are drawn again with weak-areas-r7-long.
 # replan_round (10 Dec 2026, once): round 7 (r008) started from round 6's adapter and I cancelled it at step 13. It keeps
 # its 3,000 fresh rows, takes every row of round 6 again (replay_round 7: round 6 is no longer the best, set_best), and
 # trains from round 4's (r005) adapter from the start (init_round 5; its first plan, data and training renamed
@@ -228,7 +233,13 @@ term_loss: {file: data/eval/term_heldout.jsonl, max_rows: 200, seq_len: 12288}
 
 train:   # the first run's settings (experiments/2026-10-19_first-run.yaml); recipes override keys under their own train:
   base_model: C:/AI/training/models/hf/hub/models--unsloth--Qwen3.8-27B-unsloth-bnb-4bit/snapshots/8aa5f05d26b7205477066e1449e0af13f762a299
-  seq_len: 12288        # 21 Oct 2026: the longest row that fits with margin. 5 steps on the 12 longest 12k GLM-5.3 steps
+  seq_len: 16384        # 11 Dec 2026, my call "if the hardest problems are failing then increase the token cap":
+                        # the row-cap memory test (scripts/cap_test.py, results/research/captest_2026-12-11 and
+                        # -b) passed 16k twice with the pinned-buffer fix, tiled MLP and 0.5 GB loss pieces
+                        # (train_memory), lowest free memory 10.4 GiB; 20k fell under its 6 GiB line both times
+                        # (4.5 and 4.8). The SSD copies (offload_dir) freed no RAM there, so they stay off. Pools
+                        # built at 12,288 stay usable (their rows are shorter); new pools carry _16k.
+                        # Was 12288 (21 Oct 2026): the longest row that fits with margin. 5 steps on the 12 longest 12k GLM-5.3 steps
                         # (experiments/dryrun-27b-12k.yaml): torch peak 27.2 GiB of 32, >= 11.2 GB RAM free, 88 tok/s;
                         # 16,384 crashed in its first forward (results/dryrun-27b-16k). Pools carry the cap in their name.
   batch_size: 1
@@ -388,6 +399,170 @@ sources:
     pool_rows: 100000
     share: 0           # runs that use Python fill in here once the rest run out
     group: terminal
+# 11 Dec 2026, the longer row cap (option A): the same public sources prepared at 16k, picked only by round 7's tiers
+# (share 0). Open-SWE one pool per language, so a tier knows a step's language; Qwen3.8-Flash-Next's own card puts it
+# above Qwen3.8-27B on SWE-bench Multilingual (81.0 vs 73.8), SWE-bench Pro (62.5 vs 61.7) and LiveCodeBench v6
+# (91.9 vs 90.3); only its xhigh runs (the thinking-low and thinking-medium folders stay out).
+  - name: swe_v4flash_go_16k
+    kind: messages
+    dataset: nvidia/Open-SWE-Traces                    # CC-BY-4.0; DeepSeek V4-Flash-0731, reasoning_effort max
+    revision: 1db674173119d71df45c22007af99e214600711a
+    files: "data/openhands/deepseek_v4_flash_0731/"
+    where: ["resolved=1", "language=go"]
+    turns: each
+    report_fields: [language]
+    min_think_tokens: 150
+    order: think_desc
+    holdout: {col: repo, mod: 20}                      # the same repositories held out as openswe_v4flash_12k
+    pool_rows: 200000
+    min_pool_rows: 1
+    share: 0
+    group: swe
+  - name: swe_v4flash_ts_16k
+    kind: messages
+    dataset: nvidia/Open-SWE-Traces                    # CC-BY-4.0; DeepSeek V4-Flash-0731, reasoning_effort max
+    revision: 1db674173119d71df45c22007af99e214600711a
+    files: "data/openhands/deepseek_v4_flash_0731/"
+    where: ["resolved=1", "language=ts"]
+    turns: each
+    report_fields: [language]
+    min_think_tokens: 150
+    order: think_desc
+    holdout: {col: repo, mod: 20}                      # the same repositories held out as openswe_v4flash_12k
+    pool_rows: 200000
+    min_pool_rows: 1
+    share: 0
+    group: swe
+  - name: swe_v4flash_js_16k
+    kind: messages
+    dataset: nvidia/Open-SWE-Traces                    # CC-BY-4.0; DeepSeek V4-Flash-0731, reasoning_effort max
+    revision: 1db674173119d71df45c22007af99e214600711a
+    files: "data/openhands/deepseek_v4_flash_0731/"
+    where: ["resolved=1", "language=js"]
+    turns: each
+    report_fields: [language]
+    min_think_tokens: 150
+    order: think_desc
+    holdout: {col: repo, mod: 20}                      # the same repositories held out as openswe_v4flash_12k
+    pool_rows: 200000
+    min_pool_rows: 1
+    share: 0
+    group: swe
+  - name: swe_v4flash_rust_16k
+    kind: messages
+    dataset: nvidia/Open-SWE-Traces                    # CC-BY-4.0; DeepSeek V4-Flash-0731, reasoning_effort max
+    revision: 1db674173119d71df45c22007af99e214600711a
+    files: "data/openhands/deepseek_v4_flash_0731/"
+    where: ["resolved=1", "language=rust"]
+    turns: each
+    report_fields: [language]
+    min_think_tokens: 150
+    order: think_desc
+    holdout: {col: repo, mod: 20}                      # the same repositories held out as openswe_v4flash_12k
+    pool_rows: 200000
+    min_pool_rows: 1
+    share: 0
+    group: swe
+  - name: swe_v4flash_java_16k
+    kind: messages
+    dataset: nvidia/Open-SWE-Traces                    # CC-BY-4.0; DeepSeek V4-Flash-0731, reasoning_effort max
+    revision: 1db674173119d71df45c22007af99e214600711a
+    files: "data/openhands/deepseek_v4_flash_0731/"
+    where: ["resolved=1", "language=java"]
+    turns: each
+    report_fields: [language]
+    min_think_tokens: 150
+    order: think_desc
+    holdout: {col: repo, mod: 20}                      # the same repositories held out as openswe_v4flash_12k
+    pool_rows: 200000
+    min_pool_rows: 1
+    share: 0
+    group: swe
+  - name: swe_flashnext_go_16k
+    kind: messages
+    dataset: nvidia/Open-SWE-Traces                    # CC-BY-4.0; Qwen3.8-Flash-Next, thinking xhigh (Open-SWE-Traces v2.0)
+    revision: ff9795fd83e47a856aacbbe8c3775ba5ec3100c8
+    files: "data/openhands/qwen38_flash_next/scale-swe/train-*,data/openhands/qwen38_flash_next/swe-rebench-v2/train-*"
+    where: ["resolved=1", "language=go"]
+    turns: each
+    report_fields: [language]
+    min_think_tokens: 150
+    order: think_desc
+    holdout: {col: repo, mod: 20}                      # the same repositories held out as openswe_v4flash_12k
+    pool_rows: 200000
+    min_pool_rows: 1
+    share: 0
+    group: swe
+  - name: swe_flashnext_ts_16k
+    kind: messages
+    dataset: nvidia/Open-SWE-Traces                    # CC-BY-4.0; Qwen3.8-Flash-Next, thinking xhigh (Open-SWE-Traces v2.0)
+    revision: ff9795fd83e47a856aacbbe8c3775ba5ec3100c8
+    files: "data/openhands/qwen38_flash_next/scale-swe/train-*,data/openhands/qwen38_flash_next/swe-rebench-v2/train-*"
+    where: ["resolved=1", "language=ts"]
+    turns: each
+    report_fields: [language]
+    min_think_tokens: 150
+    order: think_desc
+    holdout: {col: repo, mod: 20}                      # the same repositories held out as openswe_v4flash_12k
+    pool_rows: 200000
+    min_pool_rows: 1
+    share: 0
+    group: swe
+  - name: swe_flashnext_js_16k
+    kind: messages
+    dataset: nvidia/Open-SWE-Traces                    # CC-BY-4.0; Qwen3.8-Flash-Next, thinking xhigh (Open-SWE-Traces v2.0)
+    revision: ff9795fd83e47a856aacbbe8c3775ba5ec3100c8
+    files: "data/openhands/qwen38_flash_next/scale-swe/train-*,data/openhands/qwen38_flash_next/swe-rebench-v2/train-*"
+    where: ["resolved=1", "language=js"]
+    turns: each
+    report_fields: [language]
+    min_think_tokens: 150
+    order: think_desc
+    holdout: {col: repo, mod: 20}                      # the same repositories held out as openswe_v4flash_12k
+    pool_rows: 200000
+    min_pool_rows: 1
+    share: 0
+    group: swe
+  - name: swe_flashnext_rust_16k
+    kind: messages
+    dataset: nvidia/Open-SWE-Traces                    # CC-BY-4.0; Qwen3.8-Flash-Next, thinking xhigh (Open-SWE-Traces v2.0)
+    revision: ff9795fd83e47a856aacbbe8c3775ba5ec3100c8
+    files: "data/openhands/qwen38_flash_next/scale-swe/train-*,data/openhands/qwen38_flash_next/swe-rebench-v2/train-*"
+    where: ["resolved=1", "language=rust"]
+    turns: each
+    report_fields: [language]
+    min_think_tokens: 150
+    order: think_desc
+    holdout: {col: repo, mod: 20}                      # the same repositories held out as openswe_v4flash_12k
+    pool_rows: 200000
+    min_pool_rows: 1
+    share: 0
+    group: swe
+  - name: swe_flashnext_java_16k
+    kind: messages
+    dataset: nvidia/Open-SWE-Traces                    # CC-BY-4.0; Qwen3.8-Flash-Next, thinking xhigh (Open-SWE-Traces v2.0)
+    revision: ff9795fd83e47a856aacbbe8c3775ba5ec3100c8
+    files: "data/openhands/qwen38_flash_next/scale-swe/train-*,data/openhands/qwen38_flash_next/swe-rebench-v2/train-*"
+    where: ["resolved=1", "language=java"]
+    turns: each
+    report_fields: [language]
+    min_think_tokens: 150
+    order: think_desc
+    holdout: {col: repo, mod: 20}                      # the same repositories held out as openswe_v4flash_12k
+    pool_rows: 200000
+    min_pool_rows: 1
+    share: 0
+    group: swe
+  - name: tachibana4_v4pro_16k
+    kind: fields
+    dataset: sequelbox/Tachibana4-DeepSeek-V4-Pro
+    prompt_field: prompt
+    response_field: completion
+    require_think: true
+    order: think_desc
+    pool_rows: 20000
+    share: 0
+    group: code
   - name: math_v4_aops
     kind: messages
     dataset: nvidia/Nemotron-SFT-Math-v4               # DeepSeek-V4-Pro High, answers checked against references
@@ -430,6 +605,37 @@ recipes:
       - {label: javascript, source: tachibana4_v4pro_nopy_12k, answer_langs: [javascript]}
       - {label: java, source: tachibana4_v4pro_nopy_12k, answer_langs: [java]}
       - {label: cpp, source: tachibana4_v4pro_nopy_12k, answer_langs: [cpp]}
+  - id: weak-areas-r7-long
+    note: "My round 7 call at the longer row cap (11 Dec 2026, option A, no Python): continue round 4's adapter (PC
+      r005) on every row of round 6 plus 3,000 fresh rows at 16k, tier by tier: up to 800 Go answers, then every
+      Open-SWE step right after a Go, TypeScript, JavaScript, Rust or Java error (DeepSeek V4-Flash-0731 and
+      Qwen3.8-Flash-Next, repository tests pass), then at most 600 Rust, 400 TypeScript, 250 JavaScript, 250 Java and
+      200 C++ answers, then any of those to fill. The 598 ordinary GLM-5.3 rows of the 12,288 draw are gone. The
+      build check passes over whole programs that don't build (research/round7/long-cap/README.md)."
+    init: best
+    rows: 3000
+    roll_forward: false
+    needs_best: 5
+    needs_best_why: "round 4 (PC r005) is meant to be the best (my 10 Dec call); ask me first"
+    tiers:
+      - {label: go answers, source: tachibana4_v4pro_16k, answer_langs: [go], drop_answer_langs: [python], rows: 800}
+      - {label: go banaxi, source: banaxi_v4pro_nopy_12k, answer_langs: [go]}
+      - {label: go fix steps v4-flash, source: swe_v4flash_go_16k, steps: error_fix, error_langs: [go]}
+      - {label: go fix steps flash-next, source: swe_flashnext_go_16k, steps: error_fix, error_langs: [go]}
+      - {label: typescript fix steps v4-flash, source: swe_v4flash_ts_16k, steps: error_fix, error_langs: [typescript]}
+      - {label: typescript fix steps flash-next, source: swe_flashnext_ts_16k, steps: error_fix, error_langs: [typescript]}
+      - {label: javascript fix steps v4-flash, source: swe_v4flash_js_16k, steps: error_fix, error_langs: [javascript]}
+      - {label: javascript fix steps flash-next, source: swe_flashnext_js_16k, steps: error_fix, error_langs: [javascript]}
+      - {label: rust fix steps v4-flash, source: swe_v4flash_rust_16k, steps: error_fix, error_langs: [rust]}
+      - {label: rust fix steps flash-next, source: swe_flashnext_rust_16k, steps: error_fix, error_langs: [rust]}
+      - {label: java fix steps v4-flash, source: swe_v4flash_java_16k, steps: error_fix, error_langs: [java]}
+      - {label: java fix steps flash-next, source: swe_flashnext_java_16k, steps: error_fix, error_langs: [java]}
+      - {label: rust answers, source: tachibana4_v4pro_16k, answer_langs: [rust], drop_answer_langs: [python], rows: 600}
+      - {label: typescript answers, source: tachibana4_v4pro_16k, answer_langs: [typescript], drop_answer_langs: [python], rows: 400}
+      - {label: javascript answers, source: tachibana4_v4pro_16k, answer_langs: [javascript], drop_answer_langs: [python], rows: 250}
+      - {label: java answers, source: tachibana4_v4pro_16k, answer_langs: [java], drop_answer_langs: [python], rows: 250}
+      - {label: cpp answers, source: tachibana4_v4pro_16k, answer_langs: [cpp], drop_answer_langs: [python], rows: 200}
+      - {label: fill, source: tachibana4_v4pro_16k, answer_langs: [go, rust, typescript, javascript, java, cpp], drop_answer_langs: [python]}
   - id: r002-x0.25
     note: "round 2's adapter (the prototype, rejected at full strength) at 0.25 strength, with no training: the whole
       keep test against the base. Kept, it is the best and its rows its lineage, and the next round continues it with
