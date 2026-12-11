@@ -19,6 +19,11 @@ Trainer guard: free floor 4 GiB, GPU stop at 44 GiB whatever the free memory.
 It runs only while the PC is idle: no loop, trainer or llama-server process, at least 20 GiB free memory and 40 GiB free
 on the disk before each run. If the loop starts, commit goes over 80 GB, or a STOP file appears in the report folder
 while a run goes, that run gets a STOP file and the test ends. Report: results/research/captest_DATE/report.txt, .json.
+
+--no-disk CAP (or auto = the longest cap with the SSD copies that passed in this test) then runs that cap once more
+without them (run N), to see whether the SSD copies are needed. --tag X puts a second test on one day in
+captest_DATE-X. The portal's own --run-dir and --resume are taken and ignored, so the portal can start this like a
+training run (it closes ComfyUI and unloads Ollama first, and brings them back after, as for training).
 """
 import argparse
 import json
@@ -89,7 +94,11 @@ def busy(ps, skip=()):
 
 def big(ps):
     rows = sorted((p for p in ps if operator.gt(p["private_gib"], 1.0)), key=lambda p: -p["private_gib"])
-    return [f"{p['name']} {p['pid']} {p['private_gib']} GiB" for p in rows[:10]]
+    out = []
+    for p in rows[:10]:
+        script = next((os.path.basename(a) for a in p["cmd"][1:] if a.lower().endswith(".py")), "")
+        out.append(f"{p['name']} {p['pid']}" + (f" ({script})" if script else "") + f" {p['private_gib']} GiB")
+    return out
 
 
 def portal_ok():
@@ -251,6 +260,7 @@ def run_one(name, cap, tiled, disk, rows_file, steps, trainer):
     child = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, cwd=ROOT)
     say(f"{name} cap {cap} tiled {tiled} disk {disk}: trainer pid {child.pid}, folder {run_dir}")
     stop_why, t_start, t_stop, disk_max, n = None, time.time(), None, 0, 0
+    low, low_others = None, []  # the lowest free reading this test saw while the run went, and who else held memory
     while child.poll() is None:
         time.sleep(10)
         n += 1
@@ -266,9 +276,13 @@ def run_one(name, cap, tiled, disk, rows_file, steps, trainer):
             mine = {child.pid} | {c.pid for c in psutil.Process(child.pid).children(recursive=True)}
         except psutil.Error:
             mine = {child.pid}
+        ps_now = procs()
+        av = sysm.get("avail_gib")
+        if av is not None and (low is None or operator.lt(av, low)):
+            low, low_others = av, big([p for p in ps_now if p["pid"] not in mine])
         if os.path.exists(os.path.join(OUT, "STOP")):
             stop_why = "STOP file in the report folder"
-        elif busy(procs(), skip=mine):
+        elif busy(ps_now, skip=mine):
             stop_why = "the loop or another trainer started"
         elif operator.gt(sysm.get("commit_gib") or 0, COMMIT_STOP):
             stop_why = f"commit {sysm.get('commit_gib')} GB over {COMMIT_STOP}"
@@ -285,11 +299,13 @@ def run_one(name, cap, tiled, disk, rows_file, steps, trainer):
     if stop_why:
         res["pass"] = False
         res["why"].append("stopped by this test: " + stop_why)
-    if rc is not None:  # the trainer is gone: its adapter and any offload files it left are ours to remove
+    if rc is not None:  # the trainer is gone: its adapter, checkpoints and any offload files it left are ours to remove
         shutil.rmtree(os.path.join(run_dir, "adapter"), ignore_errors=True)
+        shutil.rmtree(os.path.join(run_dir, "checkpoints"), ignore_errors=True)
         if disk:
             shutil.rmtree(OFFLOAD, ignore_errors=True)
     res.update(name=name, cap=cap, tiled=tiled, disk=disk, run_dir=run_dir, stopped=stop_why, rc=rc,
+               low_free_seen=low, others_at_low=low_others,
                offload_disk_max_gib=round(disk_max / 2 ** 30, 2) if disk else None)
     return res
 
@@ -323,6 +339,9 @@ def report(results, meta):
         lines.append(f"  offload buffers after load: {fmt(r['offload_buffers'])}")
         lines.append(f"  free at start {r['free_at_start']} GiB; other processes over 1 GiB: "
                      + (", ".join(r["others"]) or "none"))
+        if "others_at_low" in r:
+            lines.append(f"  at the lowest free reading this test took every 10 s ({fmt(r['low_free_seen'])} GiB), "
+                         "other processes over 1 GiB: " + (", ".join(r["others_at_low"]) or "none"))
         lines.append("  step | tokens | seconds | loss | torch peak | GPU ded+shr | lowest free | max commit")
         for s in r["steps"]:
             lines.append("  " + " | ".join(fmt(s[k]) for k in ("step", "tokens", "seconds", "loss", "torch_peak_gib",
@@ -340,7 +359,14 @@ def main():
     ap.add_argument("--swe-conversations", type=int, default=6000)
     ap.add_argument("--trainer", default=os.path.join(ROOT, "scripts", "train_longrun.py"))
     ap.add_argument("--no-portal-check", action="store_true", help="tests only")
+    ap.add_argument("--no-disk", default="0", help="a cap, or auto: run it again without the SSD copies at the end")
+    ap.add_argument("--tag", default="", help="folder suffix for a second test on one day")
+    ap.add_argument("--run-dir", help="set by the portal; not used")
+    ap.add_argument("--resume", action="store_true", help="set by the portal; not used")
     args = ap.parse_args()
+    global OUT, RUNS
+    if args.tag:
+        OUT, RUNS = OUT + "-" + args.tag, RUNS + "-" + args.tag
     os.makedirs(os.path.join(OUT, "logs"), exist_ok=True)
     os.makedirs(RUNS, exist_ok=True)
     with open(BASE_CFG, encoding="utf-8") as fh:
@@ -355,9 +381,8 @@ def main():
     cand = build(snap, args.swe_conversations)
     picked, results = {}, []
     wanted = set(args.runs.split(","))
-    for name, cap, tiled, disk in PLAN:
-        if name not in wanted:
-            continue
+
+    def attempt(name, cap, tiled, disk):
         if cap not in picked:
             picked[cap] = pick(cand, snap, cap, args.rows)
             say(f"cap {cap}: rows {picked[cap][1].get('kept')} tokens {picked[cap][1].get('kept_tokens')}")
@@ -383,15 +408,30 @@ def main():
             results.append({"name": name, "cap": cap, "why": why})
             report(results, meta)
             say(f"{name}: not run, {why}")
-            break
+            return None
         res = run_one(name, cap, tiled, disk, rows_file, args.steps, args.trainer)
         res.update(rows=info, others=big(ps), free_at_start=free, disk_free_at_start_gib=disk_free)
         results.append(res)
         report(results, meta)
         say(f"{name}: " + ("PASS" if res["pass"] else "FAIL " + "; ".join(res["why"]))
             + (" (torch peak over 29)" if res["torch_over_29"] else ""))
+        return res
+
+    for name, cap, tiled, disk in PLAN:
+        if name not in wanted:
+            continue
+        res = attempt(name, cap, tiled, disk)
+        if res is None:
+            break
         if not res["pass"] and name not in ("R1", "R2"):  # R1 and R2 only show what each switch saves at 12k
             break
+    if args.no_disk == "auto":
+        caps = [r["cap"] for r in results if r.get("pass") and r.get("disk") and operator.gt(r["cap"], 12288)]
+        nd_cap = max(caps) if caps else 0
+    else:
+        nd_cap = int(args.no_disk)
+    if nd_cap:
+        attempt("N", nd_cap, True, False)
     meta["finished"] = time.strftime("%Y-%m-%d %H:%M:%S")
     report(results, meta)
     say("done; report " + os.path.join(OUT, "report.txt"))
