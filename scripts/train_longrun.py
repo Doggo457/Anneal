@@ -29,6 +29,10 @@ Long-run config keys (defaults in brackets):
   expect_trainable_params: []  if set, the run refuses to start with any other LoRA parameter count
   empty_cache_between_microbatches: [true]   release the CUDA/HIP allocator cache after every micro-batch
   pinned_offload: [false]      pinned host buffers for Unsloth's offloaded checkpoints (false = pageable)
+  offload_dir: []              keep Unsloth's offloaded checkpoints in memory-mapped files in this folder instead of
+                               in RAM (anneal/disk_offload.py; same bytes, so the same training maths)
+  tiled_mlp: [false]           Unsloth's tiled MLP (unsloth_tiled_mlp): the MLP layers worked out a slice of the
+                               row at a time, the same sums with a lower memory peak and slower steps
   warm_up_longest_row: [true]  one forward + backward on the longest row before step 1 (gradients dropped)
   ce_target_gb: []             fixed memory budget for Unsloth's fused cross entropy (UNSLOTH_CE_LOSS_TARGET_GB)
   mem_debug: [false]           log memory just before the loss in every forward
@@ -385,9 +389,17 @@ def train(args, cfg, run, run_dir, ckpt_dir, stop_file):
     if cfg.get("ce_target_gb"):
         # Unsloth sizes its fused cross-entropy chunks from half the free device memory (read at import time).
         os.environ["UNSLOTH_CE_LOSS_TARGET_GB"] = str(cfg["ce_target_gb"])
+    if not cfg.get("pinned_offload", False):
+        # 10 Dec 2026: set before Unsloth loads the model. Its first 200 offload buffers are made during
+        # from_pretrained and read this switch then, so setting it later (as before) left them pinned: pinned host
+        # memory counts in the GPU's 43.9 GiB pool, and growing one failed in the 16k dry run of 21 Oct.
+        os.environ["UNSLOTH_DISABLE_PINNED_MEMORY"] = "1"
     if engine == "unsloth":
         import unsloth  # noqa: F401,E402  (must come before transformers/trl/peft)
         from unsloth import FastLanguageModel, FastModel  # noqa: E402
+        if cfg.get("offload_dir"):
+            from anneal import disk_offload  # noqa: E402
+            print(f"offloaded checkpoints in memory-mapped files: {disk_offload.install(cfg['offload_dir'])}")
 
         from anneal import gdn_heads, short_conv  # noqa: E402
         print(gdn_heads.apply(cfg["base_model"], cfg.get("gdn_heads", "stock")))
@@ -420,12 +432,25 @@ def train(args, cfg, run, run_dir, ckpt_dir, stop_file):
     if engine == "unsloth":
         Loader = FastModel if cfg.get("loader", "FastLanguageModel") == "FastModel" else FastLanguageModel
         # As smoke-27b-stock: 4-bit NF4 weights, bf16 compute.
+        extra = {"unsloth_tiled_mlp": True} if cfg.get("tiled_mlp") else {}
         model, tok = Loader.from_pretrained(model_name=cfg["base_model"], max_seq_length=int(cfg["seq_len"]),
                                             load_in_4bit=load_in_4bit, load_in_8bit=load_in_8bit,
-                                            dtype=torch.bfloat16)
+                                            dtype=torch.bfloat16, **extra)
         short_conv.patch_loaded()  # Unsloth's compiled copy of the model code is imported during the load
         model = Loader.get_peft_model(model, use_gradient_checkpointing="unsloth",
                                       random_state=int(cfg.get("seed", 42)), **lora)
+        try:
+            import unsloth_zoo.gradient_checkpointing as ugc  # noqa: E402
+            bufs = ugc.CPU_BUFFERS or []
+            offload = {"buffers": len(bufs),
+                       "pinned": sum(1 for b in bufs if getattr(b, ugc.HOST_PINNED_ATTR, False)),
+                       "tiled_mlp": bool(cfg.get("tiled_mlp"))}
+            if cfg.get("offload_dir"):
+                offload["disk"] = disk_offload.report()
+        except Exception as e:  # a report only: never stop the run for it
+            offload = {"error": repr(e)}
+        print(f"offload buffers after load: {offload}")
+        run.metric(event="offload_buffers", **offload)
     else:
         from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
         from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
