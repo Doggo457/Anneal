@@ -827,7 +827,7 @@ class World:
             out = arg("--out")
             name = os.path.basename(out)
             n = {"tachibana4_v4pro": 720, "banaxi_v4pro": 20, "math_v4_aops": 120, "openswe_v4flash_12k": 60,
-                 "tachibana4_v4pro_nopy_12k": 60, "banaxi_v4pro_nopy_12k": 60}[name]
+                 "tachibana4_v4pro_nopy_12k": 60, "banaxi_v4pro_nopy_12k": 60}.get(name, 60)  # 60: the longer-cap pools
             answers = self.pool_answers.get(name) or {}
             E.write_jsonl(os.path.join(out, "train.jsonl"),
                           [{"messages": [{"role": "user", "content": f"{name} q{i}"},
@@ -1025,6 +1025,7 @@ def setup_world(tmp):
     cfg.pop("close_round", None)  # the same
     cfg["replay_all"] = False  # test_replay_all_and_replan_round covers it; the rounds here replay 25%
     cfg.pop("replan_round", None)  # the same
+    cfg.pop("set_best", None)  # test_set_best_and_replay_round covers it
     # the loop's mechanics on a fixed mix (85% / 5% / 10%); the live mix's other sources are still prepared, so their
     # command lines are checked (check_child_commands), but carry share 0 here
     sim_shares = {"tachibana4_v4pro": 0.85, "banaxi_v4pro": 0.05, "math_v4_aops": 0.10}
@@ -1046,7 +1047,9 @@ def setup_world(tmp):
     os.makedirs(os.path.join(tmp, "scripts"))
     open(os.path.join(tmp, "scripts", "prepare_dataset.py"), "w").write('ap.add_argument("--decontaminate-gate")\n'
                                                                        'p.add_argument("--drop-answer-lang")\n')
-    open(os.path.join(tmp, "scripts", "train_longrun.py"), "w").write("def load_init_adapter(model, path, lora): ...\n")
+    open(os.path.join(tmp, "scripts", "train_longrun.py"), "w").write(
+        "def load_init_adapter(model, path, lora): ...\n"
+        + "".join(f"# {m}\n" for m in L.MEMORY_MARKERS.values()))  # the trainer that reads train_memory's keys
     # patch the world into the modules
     L.ROOT = tmp
     L.POOLS = os.path.join(tmp, "data", "processed", "loop")
@@ -4742,3 +4745,268 @@ def _set_best_and_replay_round(tmp, order):
     b = state()["best"]
     assert b["round"] == 4 and b["init_round"] == 2
     assert b["lineage"] == best3["lineage"] + [[nm, ix] for nm, ix in p4["slices"].items()], b["lineage"]
+
+
+def test_error_fix_steps():
+    """11 Dec 2026, option A of the longer row cap: an error-fix step is an agent step right after a tool or terminal
+    output that shows an error of one of ERROR_PATTERNS' languages, whatever the step then does (an OpenHands fix is
+    usually an edit); error_langs keeps only those languages."""
+    def step(output, role="tool"):
+        call = {"type": "function", "function": {"name": "str_replace_editor", "arguments": "{}"}}
+        return {"messages": [{"role": "system", "content": "s"}, {"role": "user", "content": "issue"},
+                             {"role": "assistant", "content": "<think>r</think>", "tool_calls": [call]},
+                             {"role": role, "content": output},
+                             {"role": "assistant", "content": "<think>fix it</think>", "tool_calls": [call]}]}
+    go = step("# example.com/x\npkg/a.go:12:5: undefined: foo\npkg/a.go:3:2: \"os\" imported and not used")
+    rust = step("error[E0425]: cannot find value `x` in this scope\nerror: could not compile `x`")
+    java = step("src/Main.java:3: error: cannot find symbol")
+    ts = step("src/a.ts(3,1): error TS2304: Cannot find name 'x'.")
+    both = step("src/a.ts(3,1): error TS2322: no\nTypeError: Cannot read properties of undefined")
+    js = step("ReferenceError: foo is not defined\n    at Object.<anonymous> (test/a.test.js:4:3)")
+    term = step("main.go:7:9: declared and not used: n", role="user")  # a terminal agent's output comes as a user turn
+    assert [L.error_fix_langs(r) for r in (go, rust, java, ts, js, term)] == [
+        {"go"}, {"rust"}, {"java"}, {"typescript"}, {"javascript"}, {"go"}]
+    assert L.error_fix_langs(both) == {"typescript", "javascript"}
+    assert L.error_fix_langs(step("ok  \texample.com/x\t0.01s")) == frozenset()  # tests pass: no error
+    no_tail = {"messages": go["messages"][:-1]}  # the last message is the output, not a step
+    after_reply = {"messages": go["messages"][:3]}  # an assistant turn after an assistant turn
+    assert L.error_fix_langs(no_tail) == frozenset() and L.error_fix_langs(after_reply) == frozenset()
+    assert L.error_fix_langs({"messages": []}) == frozenset()
+    rows = [go, ts, step("all good"), js, both, rust]
+    feats = {i: (L.answer_langs(r), L.compile_fix_lang(r), L.error_fix_langs(r)) for i, r in enumerate(rows)}
+    order = [5, 4, 3, 2, 1, 0]
+    assert L.tier_candidates({"source": "s", "steps": "error_fix"}, order, feats) == [5, 4, 3, 1, 0]
+    assert L.tier_candidates({"source": "s", "steps": "error_fix", "error_langs": ["typescript"]}, order,
+                             feats) == [4, 1]
+    assert L.tier_candidates({"source": "s", "steps": "error_fix", "error_langs": ["go", "rust"]}, order,
+                             feats) == [5, 0]
+    for bad, why in (({"source": "s", "error_langs": ["go"]}, "goes with steps: error_fix"),
+                     ({"source": "s", "steps": "error_fix", "error_langs": ["cobol"]}, "no error pattern"),
+                     ({"source": "s", "steps": "build_fix"}, "unknown steps")):
+        try:
+            L.tier_candidates(bad, order, feats)
+        except RuntimeError as e:
+            assert why in str(e), e
+        else:
+            raise AssertionError(f"tier {bad} accepted")
+
+
+def test_blocked_keys_and_replay():
+    """11 Dec 2026: blocked_keys reads the reworded-copy check's keys and the BFCL and CWEval word-overlap keys
+    (scripts/guard_decontam.py); drop_blocked leaves those rows out of a replay, by row key, with no tokenizer."""
+    tmp = tempfile.mkdtemp(prefix="anneal-loop-test-")
+    saved = E.EVAL_DIR
+    try:
+        E.EVAL_DIR = os.path.join(tmp, "eval")
+        assert L.blocked_keys() == set()
+        os.makedirs(os.path.join(E.EVAL_DIR, "paraphrase"))
+        open(os.path.join(E.EVAL_DIR, "paraphrase", "blocked_keys.txt"), "w").write("a\nb\n")
+        assert L.blocked_keys() == {"a", "b"}
+        open(os.path.join(E.EVAL_DIR, "guard_overlap_keys.txt"), "w").write("c\n\n")
+        assert L.blocked_keys() == {"a", "b", "c"}
+        pools = os.path.join(tmp, "pools")
+        rows = [{"messages": [{"role": "user", "content": f"q{i}"}, {"role": "assistant", "content": "a"}]}
+                for i in range(6)]
+        E.write_jsonl(os.path.join(pools, "p", "train.jsonl"), rows)
+        E.write_jsonl(os.path.join(pools, "r", "train.jsonl"), rows[:2])
+        k = [L.row_key(r) for r in rows]
+        lineage = [["p", [0, 2, 4]], ["r", [1]]]
+        assert L.drop_blocked(lineage, set(), pools) == (lineage, {})
+        assert L.drop_blocked(lineage, {k[2], k[1]}, pools) == ([["p", [0, 4]]], {"p": 1, "r": 1})
+        # think_tokens.json gives the keys when it matches the pool (the PC's pools all have one)
+        size = os.path.getsize(os.path.join(pools, "p", "train.jsonl"))
+        json.dump({"size": size, "keys": ["x0", "x1", "x2", "x3", "x4", "x5"], "tokens": [1] * 6},
+                  open(os.path.join(pools, "p", "think_tokens.json"), "w"))
+        assert L.pool_keys(os.path.join(pools, "p"))[4] == "x4"
+        assert L.drop_blocked([["p", [3, 4]]], {"x4"}, pools) == ([["p", [3]]], {"p": 1})
+    finally:
+        E.EVAL_DIR = saved
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_live_round7_long():
+    """The live loop.yaml for round 7 at the longer row cap (11 Dec 2026, option A): the redraw recipe is there and is
+    the one the loop picks after weak-areas-r7, every tier names a source with a known kind of step and no Python, the
+    new Open-SWE pools hold out the same repositories as the held-out bug-fix steps, and the trainer settings are
+    memory-only ones the trainer reads."""
+    cfg = L.load_config(L.CONFIG)
+    rp = cfg["replan_round"]
+    if "redraw" not in rp:  # loop.yaml still has round 7 at 12k: the longer-cap yaml goes in once the cap is set
+        return
+    recipes = {r["id"]: r for r in cfg["recipes"]}
+    assert rp["redraw"] in recipes and rp["init_round"] == 5 and rp["replay_round"] == 7
+    ids = [r["id"] for r in cfg["recipes"]]
+    assert ids.index(rp["redraw"]) == ids.index("weak-areas-r7") + 1
+    # on the PC round 7 was planned with weak-areas-r7 and never finished, so it isn't done; the redraw counts it done
+    st = {"recipes_done": ["v4pro-1"], "rounds": [], "stacks_dropped": [], "best": {"init": "best"}}
+    assert L.pick_recipe(L.Loop.extra_rows_cfg(cfg, cfg["rows_per_round"]), st)["id"] == "weak-areas-r7"
+    st["recipes_done"].append("weak-areas-r7")
+    assert L.pick_recipe(L.Loop.extra_rows_cfg(cfg, cfg["rows_per_round"]), st)["id"] == rp["redraw"]
+    r = recipes[rp["redraw"]]
+    assert r["rows"] == 3000 and r["needs_best"] == 5 and r["roll_forward"] is False
+    srcs = {s["name"]: s for s in cfg["sources"]}
+    seq = int(cfg["train"]["seq_len"])
+    held = srcs["openswe_v4flash_12k"]["holdout"]
+    for t in r["tiers"]:
+        assert not set(t) - set(L.TIER_KEYS), t
+        s = srcs[t["source"]]
+        assert L.selects(s) and L.reasoning_source(s), t
+        assert "python" not in (t.get("answer_langs") or []), t
+        if t.get("answer_langs"):
+            assert "python" in (t.get("drop_answer_langs") or []) or "nopy" in t["source"], t
+        if t.get("steps") == "error_fix":
+            assert s["kind"] == "messages" and s["holdout"] == held and s["share"] == 0, s
+            assert s["name"].endswith(f"_{seq // 1024}k"), s
+        L.tier_candidates(t, [], {})  # the tier's keys are valid
+    assert set(L.train_memory(cfg)) <= set(L.MEMORY_ONLY) and L.train_memory(cfg)["tiled_mlp"] is True
+    news = [s for s in cfg["sources"] if s["name"].endswith(f"_{seq // 1024}k")]
+    assert len(news) == 11 and all(s["share"] == 0 for s in news)
+    fn = [s for s in news if "flashnext" in s["name"]]
+    assert all("thinking" not in s["files"] and s["files"].count("train-*") == 2 for s in fn), fn
+
+
+def test_replan_round_redraw():
+    """11 Dec 2026 (loop.yaml replan_round redraw), option A of my longer row cap: a round paused in training draws its
+    fresh rows again with the recipe the loop would pick now, at the train settings now in loop.yaml (a longer
+    seq_len); its earlier fresh rows go back to the unused rows first, so the new draw can take them again; the best's
+    rows are replayed except the ones flagged against a test; a redraw naming another recipe waits with nothing set
+    aside; once only."""
+    tmp = tempfile.mkdtemp(prefix="anneal-loop-test-")
+    before = world_patches()
+    saved_count = L.count_tokens
+    try:
+        _replan_round_redraw(tmp)
+    finally:
+        L.count_tokens = saved_count
+        restore_world(before)
+        restore_polyglot()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _replan_round_redraw(tmp):
+    import yaml
+    w, cpath = setup_world(tmp)  # r003 pauses once in training
+    L.count_tokens = lambda texts: [1000 - i for i in range(len(texts))]  # most reasoning first = pool order
+    tach = "tachibana4_v4pro"
+    cfg = L.load_config(cpath)
+    for s in cfg["sources"]:
+        if s["name"] == tach:
+            s["order"] = "think_desc"  # tiers draw from selecting pools
+    # r003 is planned with a tiered recipe of its own (as round 7 was with weak-areas-r7), after r002 is kept
+    cfg["recipes"].insert(0, {"id": "short-a", "init": "best", "rows": 40, "roll_forward": False, "after_kept": 1,
+                              "tiers": [{"source": tach, "label": "first", "rows": 40}]})
+    cfg["min_rows_per_round"] = 5
+    yaml.safe_dump(cfg, open(cpath, "w", encoding="utf-8"), sort_keys=False)
+    run_dir = os.path.join(tmp, "results", "loop")
+    args = ["--config", cpath, "--run-dir", run_dir, "--max-rounds", "2"]
+    rd = lambda n: os.path.join(run_dir, "rounds", f"r{n:03d}")  # noqa: E731
+    done = lambda n, stage: json.load(open(os.path.join(rd(n), "stages", f"{stage}.done.json")))  # noqa: E731
+    state = lambda: json.load(open(os.path.join(run_dir, "state.json")))  # noqa: E731
+    flat = lambda parts: sorted((n, i) for n, ix in parts for i in ix)  # noqa: E731
+    used = lambda: set(open(os.path.join(run_dir, "used_keys.txt")).read().split())  # noqa: E731
+    assert run_main(args) == 0
+    st0 = state()
+    assert [r["status"] for r in st0["rounds"]] == ["reference", "record", "kept", "running"], st0["rounds"]
+    plan3 = done(3, "plan")
+    assert plan3["recipe"]["id"] == "short-a" and "short-a" not in st0["recipes_done"]
+    old = plan3["slices"][tach]
+    keys = L.pool_keys(os.path.join(L.POOLS, tach))
+    old_keys = {keys[i] for i in old}
+    assert old_keys <= used()
+    # one row of the best's lineage is flagged against a test: it is not replayed
+    flagged = st0["best"]["lineage"][0]
+    gkey = L.pool_keys(os.path.join(L.POOLS, flagged[0]))[flagged[1][0]]
+    open(os.path.join(E.EVAL_DIR, "guard_overlap_keys.txt"), "w").write(gkey + "\n")
+    cfg = L.load_config(cpath)
+    cfg["recipes"].insert(1, {"id": "long-a", "init": "best", "rows": 30, "roll_forward": False, "after_kept": 1,
+                              "tiers": [{"source": tach, "label": "any", "rows": 30}]})
+    cfg["train"]["seq_len"] = 24576
+    cfg["train_memory"] = dict(cfg.get("train_memory") or {}, tiled_mlp=True)
+    # a redraw naming another recipe than the one the loop would pick waits, nothing set aside
+    cfg.update(replay_all=True, replan_round={"round": 3, "redraw": "nope", "note": "my call"})
+    yaml.safe_dump(cfg, open(cpath, "w", encoding="utf-8"), sort_keys=False)
+    run_main(args)
+    status = json.load(open(os.path.join(run_dir, "status.json")))
+    assert status["state"] == "waiting" and "redraw nope" in json.dumps(status), status
+    assert done(3, "plan") == plan3 and "3" not in (state().get("replanned") or {}) and old_keys <= used()
+    # the right recipe: set aside, released, drawn again at the new settings, trained from the start
+    cfg["replan_round"] = {"round": 3, "redraw": "long-a", "note": "my call: the longer cap"}
+    yaml.safe_dump(cfg, open(cpath, "w", encoding="utf-8"), sort_keys=False)
+    assert run_main(args) == 0, open(os.path.join(run_dir, "status.json")).read()
+    st = state()
+    p3 = done(3, "plan")
+    assert p3["recipe"]["id"] == "long-a" and "long-a" in st["recipes_done"] and "short-a" in st["recipes_done"]
+    assert st["replanned"]["3"].get("redraw") == "long-a"
+    first_free = sorted(old)[:30]  # the earlier draw's rows are the first unused ones in pool order again
+    assert p3["slices"] == {tach: first_free}, (p3["slices"], first_free)
+    assert p3["train"]["seq_len"] == 24576 and p3["tiers"][0]["took"] == 30
+    rp = p3["replanned"]
+    assert rp["redraw"] == "long-a" and rp["released"] == len(set(k for n, ix in plan3["slices"].items()
+                                                                   for k in ([L.pool_keys(os.path.join(L.POOLS, n))[i]
+                                                                              for i in ix])))
+    assert rp["fresh_before"] == sum(len(ix) for ix in plan3["slices"].values()) and rp["rows_before"] == plan3["rows"]
+    want = [[n, [i for i in ix if (n, i) != (flagged[0], flagged[1][0])]] for n, ix in st0["best"]["lineage"]]
+    assert flat(p3["replay"]) == flat(want) and p3["replay_blocked"] == {flagged[0]: 1}, p3["replay_blocked"]
+    assert p3["rows"] == 30 + len(flat(want)) and p3["init"] == "best"
+    assert p3["init_adapter"].replace("\\", "/").endswith("r002/train/adapter")
+    assert st["replanned"]["3"]["redraw"] == "long-a" and st["replanned"]["3"]["fresh"] == 30
+    back = [f for f in os.listdir(run_dir) if f.startswith("used_keys.before-redraw-")]
+    assert len(back) == 1 and old_keys <= set(open(os.path.join(run_dir, back[0])).read().split())
+    assert {keys[i] for i in first_free} <= used()  # drawn again: used again
+    tag = rp["set_aside"]
+    assert os.path.isdir(os.path.join(rd(3), f"train{tag}", "checkpoints", "checkpoint-10"))
+    y3 = yaml.safe_load(open(os.path.join(rd(3), "train.yaml")))
+    assert y3["seq_len"] == 24576 and y3["tiled_mlp"] is True, y3  # train_memory rides along
+    r3 = [r for r in st["rounds"] if r["round"] == 3][0]
+    assert r3["status"] in ("kept", "rejected", "passed"), r3
+    # once
+    plan_now = done(3, "plan")
+    run_main(args)
+    assert done(3, "plan") == plan_now
+
+
+def test_guard_decontam():
+    """11 Dec 2026, scripts/guard_decontam.py: BFCL and CWEval items join decontam_extra.jsonl once (with a copy of the
+    old file), the reworded-copy check gets them as test files, and every pool row that overlaps one by the
+    word-overlap rule has its row key written for the loop to leave out."""
+    import guard_decontam as G
+    tmp = tempfile.mkdtemp(prefix="anneal-loop-test-")
+    saved = (E.EVAL_DIR, E.DECONTAM_EXTRA, G.BFCL, G.CWEVAL, G.KEYS_OUT, G.TESTS_DIR, G.REPORT_DIR, sys.argv)
+    try:
+        ev = os.path.join(tmp, "eval")
+        E.EVAL_DIR, E.DECONTAM_EXTRA = ev, os.path.join(ev, "decontam_extra.jsonl")
+        G.BFCL, G.CWEVAL = os.path.join(ev, "bfcl.jsonl"), os.path.join(ev, "cweval.jsonl")
+        G.KEYS_OUT, G.TESTS_DIR = os.path.join(ev, "guard_overlap_keys.txt"), os.path.join(ev, "paraphrase_tests")
+        G.REPORT_DIR = os.path.join(tmp, "report")
+        q = ("Help me obtain the list of all active sessions for the user account with identifier 42 from the "
+             "session manager service, including the expired ones, and sort them by their last access time")
+        E.write_jsonl(G.BFCL, [{"id": "java_7", "messages": [{"role": "user", "content": q}],
+                                "function": [{"name": "SessionManager.listSessions", "description": "Lists sessions."}]}])
+        task = ("Write a Go function that checks whether the given target URL belongs to the given domain and returns "
+                "the URL to redirect to, using https, falling back to the domain itself when it does not belong")
+        E.write_jsonl(G.CWEVAL, [{"id": "cwe_020_0_go", "messages": [{"role": "user", "content": task}]}])
+        E.write_jsonl(E.DECONTAM_EXTRA, [{"id": "g1", "prompt": "a gate problem"}])
+        pools = os.path.join(tmp, "pools")
+        rows = [{"messages": [{"role": "user", "content": "Please: " + q}, {"role": "assistant", "content": "ok"}]},
+                {"messages": [{"role": "user", "content": "unrelated question about sorting a list in Rust"},
+                              {"role": "assistant", "content": "done"}]},
+                {"messages": [{"role": "user", "content": "x"}, {"role": "assistant", "content": "a"},
+                              {"role": "user", "content": task}, {"role": "assistant", "content": "b"}]}]
+        E.write_jsonl(os.path.join(pools, "p", "train.jsonl"), rows)
+        E.write_jsonl(os.path.join(pools, "p.stale-1", "train.jsonl"), rows)  # set aside: not read
+        sys.argv = ["guard_decontam.py", "--pools", pools]
+        assert G.main() == 0
+        extra = E.read_jsonl(E.DECONTAM_EXTRA)
+        assert [r["id"] for r in extra] == ["g1", "bfcl/java_7", "bfcl/java_7/functions", "cweval/cwe_020_0_go"]
+        assert len(glob.glob(os.path.join(ev, "decontam_extra.before-guards-*.jsonl"))) == 1
+        keys = open(G.KEYS_OUT).read().split()
+        assert sorted(keys) == sorted([L.row_key(rows[0]), L.row_key(rows[2])]), keys
+        rep = json.load(open(os.path.join(G.REPORT_DIR, "report.json")))
+        assert list(rep["pools"]) == ["p"] and rep["pools"]["p"]["flagged"] == 2 and rep["decontam_added"] == 3
+        assert E.read_jsonl(os.path.join(G.TESTS_DIR, "bfcl.jsonl")) == [{"id": "java_7", "prompt": q}]
+        assert L.blocked_keys() >= set(keys)  # the loop reads them
+        # again: nothing added twice
+        assert G.main() == 0 and len(E.read_jsonl(E.DECONTAM_EXTRA)) == 4
+    finally:
+        E.EVAL_DIR, E.DECONTAM_EXTRA, G.BFCL, G.CWEVAL, G.KEYS_OUT, G.TESTS_DIR, G.REPORT_DIR, sys.argv = saved
+        shutil.rmtree(tmp, ignore_errors=True)

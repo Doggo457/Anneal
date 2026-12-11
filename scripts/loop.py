@@ -157,6 +157,15 @@ rows, instead of 25% replay. loop.yaml replan_round: {round: N, note: why} plans
 continues the best and has not finished training: its fresh and rolled-forward rows stay, the best's rows are taken
 again, and its plan, data and training so far are set aside (renamed .stale-TIME) so it trains again from the start.
 
+Round 7 at a longer row cap (11 Dec 2026), my call: "if the hardest problems are failing then increase the token
+cap, also it needs to be public data", then option A. loop.yaml replan_round redraw: RECIPE sets the round's earlier
+fresh rows aside as well: they go back to the unused rows (used_keys.txt, which they joined when they were drawn, as
+the round never trained to the end) and the round draws its fresh rows again with RECIPE, the recipe the loop would
+pick now (checked before anything is set aside); its training settings come from that draw (seq_len included). Rows
+the reworded-copy check or the BFCL and CWEval word-overlap check flags (blocked_keys) are never replayed either, as
+they are never drawn fresh. Tiers can take error_fix steps: agent steps right after a tool output that shows a build,
+type or runtime error (ERROR_PATTERNS), the steps where a strong teacher fixes its own slip.
+
 Every stage leaves rNNN/stages/STAGE.done.json and is skipped after that; stages resume inside (training from its
 checkpoint, scoring by problem). STOP (the Training page's Pause) stops cleanly. A stage that fails is retried once
 with a fresh server; a round that fails 3 times in a row with no progress in between (no stage finished, no newer
@@ -236,7 +245,12 @@ PROMPT_MARGIN = 64
 BATCH_ONLY = ("slots", "ctx")
 # loop.yaml train_memory (26 Nov 2026): training settings that change how much memory training needs at its peak, not
 # what it computes, applied to every round's training on top of its plan. Anything else there is refused.
-MEMORY_ONLY = ("ce_target_gb", "mem_guard_free_gib", "mem_guard_gpu_gib", "mem_guard_gpu_free_gib")
+# tiled_mlp and offload_dir (11 Dec 2026, the longer row cap): Unsloth's tiled MLP works the MLP layers out a slice of
+# the row at a time, and offload_dir keeps the offloaded layer checkpoints in memory-mapped files on the SSD; both
+# change where and when the numbers are worked out, not the numbers (train_longrun.py, anneal/disk_offload.py).
+MEMORY_ONLY = ("ce_target_gb", "mem_guard_free_gib", "mem_guard_gpu_gib", "mem_guard_gpu_free_gib", "tiled_mlp",
+               "offload_dir")
+MEMORY_MARKERS = {"tiled_mlp": "unsloth_tiled_mlp", "offload_dir": "disk_offload.install"}  # in train_longrun.py
 TOOLS_MARGIN = 512  # a no-worse check's tool-calling instructions around its tools' JSON (chat template), generous
 
 
@@ -353,6 +367,25 @@ def think_index(pool_dir):
     return keys, tokens
 
 
+def pool_keys(pool_dir):
+    """row_key of every row of a pool, by row index, without the tokenizer: from think_tokens.json when it matches
+    train.jsonl's size (think_index), else read from train.jsonl."""
+    f = os.path.join(pool_dir, "train.jsonl")
+    try:
+        with open(os.path.join(pool_dir, "think_tokens.json"), encoding="utf-8") as fh:
+            c = json.load(fh)
+        if c.get("size") == os.path.getsize(f) and c.get("keys") is not None:
+            return c["keys"]
+    except (OSError, ValueError):
+        pass
+    keys = []
+    with open(f, encoding="utf-8") as fh:
+        for line in fh:
+            if line.strip():
+                keys.append(row_key(json.loads(line)))
+    return keys
+
+
 def ranked_rows(src, keys, tokens):
     """Row indices a selecting source hands out, in order: rows with reasoning and at least min_think_tokens of it,
     pool order or (order: think_desc) most reasoning first, ties in pool order."""
@@ -380,7 +413,18 @@ BUILD_COMMANDS = (("go", re.compile(r"\bgo\s+(?:build|run|test|vet)\b")),
                   ("typescript", re.compile(r"\b(?:npx\s+)?tsc\b")))
 COMPILE_ERROR = re.compile(r"undefined:|declared and not used|imported and not used|cannot find symbol|error\[E\d"
                            r"|error TS\d|error:")
-TIER_KEYS = ("source", "label", "answer_langs", "drop_answer_langs", "steps", "rows", "top_up", "note")
+# steps: error_fix (11 Dec 2026, option A of the longer cap): the message just before the turn a row trains is a tool or
+# terminal output that shows an error of one of ERROR_PATTERNS' languages (error_langs: only these), whatever the
+# turn then does (an OpenHands fix is usually an edit, and the build runs a step later). JavaScript's pattern also
+# matches errors from a failing test run, not only from the build.
+ERROR_PATTERNS = (("go", re.compile(r"\.go:\d+:\d+: |declared and not used|imported and not used|\[build failed\]"
+                                    r"|undefined: \w")),
+                  ("rust", re.compile(r"error\[E\d{4}\]|could not compile")),
+                  ("java", re.compile(r"\.java:\d+: error:|COMPILATION ERROR|cannot find symbol")),
+                  ("typescript", re.compile(r"error TS\d{4}")),
+                  ("javascript", re.compile(r"SyntaxError: |ReferenceError: |TypeError: ")))
+TIER_KEYS = ("source", "label", "answer_langs", "drop_answer_langs", "steps", "error_langs", "rows", "top_up", "note")
+TIER_STEPS = ("compile_fix", "error_fix")
 
 
 def message_text(content):
@@ -415,8 +459,20 @@ def compile_fix_lang(row):
     return lang
 
 
+def error_fix_langs(row):
+    """The languages (ERROR_PATTERNS) whose errors the output just before the trained turn shows: that message is not
+    the assistant's or the system's, and the turn is the assistant's. Empty when the row is no such step."""
+    msgs = row.get("messages") or []
+    if operator.lt(len(msgs), 2) or msgs[-1].get("role") != "assistant" or msgs[-2].get("role") in ("assistant",
+                                                                                                    "system"):
+        return frozenset()
+    text = message_text(msgs[-2].get("content"))
+    return frozenset(name for name, rx in ERROR_PATTERNS if rx.search(text))
+
+
 def tier_features(path, wanted):
-    """{row index: (answer languages, compile-and-fix language or None)} for the rows of a pool at `wanted`."""
+    """{row index: (answer languages, compile-and-fix language or None, error-fix languages)} for the rows of a pool
+    at `wanted`."""
     out = {}
     with open(path, encoding="utf-8") as fh:
         idx = 0
@@ -425,7 +481,7 @@ def tier_features(path, wanted):
                 continue
             if idx in wanted:
                 row = json.loads(line)
-                out[idx] = (answer_langs(row), compile_fix_lang(row))
+                out[idx] = (answer_langs(row), compile_fix_lang(row), error_fix_langs(row))
             idx += 1
     return out
 
@@ -435,14 +491,23 @@ def tier_candidates(tier, order, feats):
     want = set(tier.get("answer_langs") or [])
     drop = set(tier.get("drop_answer_langs") or [])
     steps = tier.get("steps")
-    if steps not in (None, "compile_fix"):
-        raise RuntimeError(f"tier {tier.get('label') or tier.get('source')}: unknown steps {steps!r} (compile_fix)")
+    if steps is not None and steps not in TIER_STEPS:
+        raise RuntimeError(f"tier {tier.get('label') or tier.get('source')}: unknown steps {steps!r} "
+                           f"({', '.join(TIER_STEPS)})")
+    errs = set(tier.get("error_langs") or [])
+    if errs and steps != "error_fix":
+        raise RuntimeError(f"tier {tier.get('label') or tier.get('source')}: error_langs goes with steps: error_fix")
+    unknown = errs - {name for name, _ in ERROR_PATTERNS}
+    if unknown:
+        raise RuntimeError(f"tier {tier.get('label') or tier.get('source')}: no error pattern for {sorted(unknown)}")
     out = []
     for i in order:
         f = feats.get(i)
         if f is None or (want and not f[0] & want) or (drop and f[0] & drop):
             continue
         if steps == "compile_fix" and f[1] is None:
+            continue
+        if steps == "error_fix" and not (f[2] & errs if errs else f[2]):
             continue
         out.append(i)
     if steps == "compile_fix":
@@ -795,12 +860,33 @@ def pick_rows(path, start, n, used, skipped=None):
 
 def blocked_keys():
     """Row keys the reworded-copy check (scripts/paraphrase_check.py) flagged: rows whose question is a reworded copy
-    of a test problem. The loop never hands them out. Empty set if the check hasn't run."""
-    path = os.path.join(E.EVAL_DIR, "paraphrase", "blocked_keys.txt")
-    if not os.path.exists(path):
-        return set()
-    with open(path, encoding="utf-8") as fh:
-        return {line.strip() for line in fh if line.strip()}
+    of a test problem; and (11 Dec 2026) rows scripts/guard_decontam.py found overlapping a BFCL or CWEval item by the
+    word-overlap rule (data/eval/guard_overlap_keys.txt: the pools were made before those checks). The loop never
+    hands them out or replays them. Empty set if neither has run."""
+    out = set()
+    for path in (os.path.join(E.EVAL_DIR, "paraphrase", "blocked_keys.txt"),
+                 os.path.join(E.EVAL_DIR, "guard_overlap_keys.txt")):
+        if os.path.exists(path):
+            with open(path, encoding="utf-8") as fh:
+                out |= {line.strip() for line in fh if line.strip()}
+    return out
+
+
+def drop_blocked(lineage, blocked, pools=None):
+    """Rows of [[source, [row indices]], ...] whose row key is in blocked left out (11 Dec 2026: a replayed row is
+    checked against every test, as a fresh one is). Keys from pool_keys (pools: the pools folder, default POOLS).
+    Returns (lineage, {source: rows left out})."""
+    out, dropped, cache = [], {}, {}
+    for name, ix in lineage:
+        if blocked and name not in cache:
+            cache[name] = pool_keys(os.path.join(pools or POOLS, name))
+        keys = cache.get(name)
+        keep = [i for i in ix if keys is None or keys[i] not in blocked]
+        if operator.lt(len(keep), len(ix)):
+            dropped[name] = dropped.get(name, 0) + len(ix) - len(keep)
+        if keep:
+            out.append([name, keep])
+    return out, dropped
 
 
 def reworded_check_gaps(pool_names):
@@ -1775,12 +1861,19 @@ class Loop(fr.Controller):
         M's adapter instead of the best's (same rows: the best's rows replayed plus its own fresh rows); the best and
         how the round is judged stay as they are. replay_round: R (10 Dec 2026) replays round R's rows instead of the
         best's, where R is the best or the round loop.yaml set_best replaced; with R not the best, the round's rows on a
-        keep are R's rows plus its own new ones (plan lineage_base), and it must train from init_round's adapter."""
+        keep are R's rows plus its own new ones (plan lineage_base), and it must train from init_round's adapter.
+        redraw: RECIPE (11 Dec 2026) draws the round's fresh rows again instead of keeping them: the earlier ones go
+        back to the unused rows (used_keys.txt; the round never trained to the end), RECIPE must be the recipe the loop
+        would pick now, and the new plan's settings (train, tiers, build check) are the draw's. Rows flagged against a
+        test (blocked_keys) are not replayed."""
         rp = cfg.get("replan_round")
         if not rp:
             return
         n = int(rp["round"])
         extra = int(rp.get("extra_fresh_rows") or 0)
+        redraw = str(rp["redraw"]) if rp.get("redraw") else None
+        if redraw and extra:
+            raise Waiting("loop.yaml replan_round: redraw and extra_fresh_rows don't go together")
         init_round = rp.get("init_round")
         done_log = self.state.setdefault("replanned", {})
         entry = done_log.get(str(n))
@@ -1826,6 +1919,17 @@ class Loop(fr.Controller):
                 if extra and pick_recipe(cfg_x, self.state)["id"] != plan["recipe"]["id"]:
                     raise Waiting(f"loop.yaml replan_round: round {n}'s recipe {plan['recipe']['id']} is not the one "
                                   "the loop would plan now, so no rows are added to it")
+                if redraw:  # the earlier draw's recipe counts as done: the redraw replaces it
+                    old_id = plan["recipe"]["id"]
+                    st_x = dict(self.state, recipes_done=list(self.state["recipes_done"])
+                                + ([old_id] if old_id not in ("default", redraw) else []))
+                    now = pick_recipe(self.extra_rows_cfg(cfg, int(cfg["rows_per_round"])), st_x)["id"]
+                    if now != redraw:
+                        raise Waiting(f"loop.yaml replan_round: redraw {redraw}, but the loop would draw round {n}'s "
+                                      f"rows with {now} now")
+                    if plan.get("rolled") or plan.get("lineage"):
+                        raise Waiting(f"loop.yaml replan_round: round {n} has rolled-forward or retrained rows; redraw "
+                                      "only sets fresh rows aside")
                 tag = time.strftime("%Y%m%d-%H%M%S")
                 old_path = self.done_path("plan")[:-len(".done.json")] + f".stale-{tag}.json"
                 os.replace(self.done_path("plan"), old_path)
@@ -1839,6 +1943,17 @@ class Loop(fr.Controller):
                 if os.path.exists(ty):
                     os.replace(ty, os.path.join(self.rdir, f"train.stale-{tag}.yaml"))
                 entry = {"phase": "drawing", "old_plan": old_path, "set_aside": f".stale-{tag}"}
+                if redraw:  # the earlier fresh rows go back to the unused rows before anything new is drawn
+                    keys = set()
+                    for name, ix in plan["slices"].items():
+                        pk = pool_keys(os.path.join(POOLS, name))
+                        keys |= {pk[i] for i in ix if pk[i]}
+                    entry["released"] = self.release_used_keys(keys, tag)
+                    entry["fresh_before"] = sum(len(ix) for ix in plan["slices"].values())
+                    old_id = plan["recipe"]["id"]
+                    if old_id not in ("default", redraw) and old_id not in self.state["recipes_done"]:
+                        self.state["recipes_done"].append(old_id)
+                        entry["replaced_recipe"] = old_id
                 done_log[str(n)] = entry
                 self.save()
             plan = self.read_json(entry["old_plan"])
@@ -1846,8 +1961,25 @@ class Loop(fr.Controller):
             if cur is not None and cur.get("replanned"):
                 new = cur  # merged before a stop: only the record is left to write
             else:
+                base_plan = plan
                 slices = {k: list(v) for k, v in plan["slices"].items()}
-                if extra:
+                if redraw:
+                    if cur is not None:
+                        fresh = cur  # drawn before a stop
+                    else:
+                        stack = self.state.get("stack")
+                        self.state["stack"] = None  # rolled-forward rows stay for a later round
+                        try:
+                            fresh = self.plan(self.extra_rows_cfg(cfg, int(cfg["rows_per_round"])))
+                        finally:
+                            self.state["stack"] = stack
+                            self.save()
+                    if fresh["recipe"]["id"] != redraw:
+                        raise RuntimeError(f"replan_round redraw {redraw}: drew with {fresh['recipe']['id']}")
+                    base_plan = fresh
+                    slices = {k: list(v) for k, v in fresh["slices"].items()}
+                    added = {k: len(v) for k, v in slices.items()}
+                elif extra:
                     if cur is not None:
                         fresh = cur  # drawn before a stop
                     else:
@@ -1871,17 +2003,22 @@ class Loop(fr.Controller):
                         cache[name] = think_index(os.path.join(POOLS, name))
                     return cache[name]
 
-                n_new = sum(len(ix) for ix in slices.values()) + sum(len(ix) for _, ix in plan.get("rolled") or [])
+                n_new = sum(len(ix) for ix in slices.values()) + sum(len(ix) for _, ix in base_plan.get("rolled") or [])
                 pool, dropped = filter_rolled(src_lineage, srcs, index)
-                replay = pick_replay(pool, replay_count(cfg, plan["recipe"], pool, n_new), n)
-                rows = n_new + sum(len(ix) for _, ix in plan.get("lineage") or []) + sum(len(ix) for _, ix in replay)
-                new = dict({k: v for k, v in plan.items() if k not in ("finished", "replay_round", "lineage_base")},
-                           slices=slices, replay=replay, replay_dropped=dropped, rows=rows, best_round=best["round"],
-                           **init_fields, **base_fields,
+                pool, blocked_out = drop_blocked(pool, blocked_keys())
+                if blocked_out:
+                    self.log(f"replan_round: rows of round {rr} flagged against a test (blocked_keys), never "
+                             f"replayed: {blocked_out}")
+                replay = pick_replay(pool, replay_count(cfg, base_plan["recipe"], pool, n_new), n)
+                rows = n_new + sum(len(ix) for _, ix in base_plan.get("lineage") or []) + sum(len(ix) for _, ix in replay)
+                new = dict({k: v for k, v in base_plan.items() if k not in ("finished", "replay_round", "lineage_base")},
+                           slices=slices, replay=replay, replay_dropped=dropped, replay_blocked=blocked_out, rows=rows,
+                           best_round=best["round"], **init_fields, **base_fields,
                            replanned={"time": time.strftime("%Y-%m-%d %H:%M:%S"), "note": str(rp.get("note") or "").strip(),
                                       "rows_before": plan.get("rows"), "fresh_added": added,
                                       "replay_before": sum(len(ix) for _, ix in plan.get("replay") or []),
-                                      "set_aside": entry["set_aside"]})
+                                      "set_aside": entry["set_aside"], "redraw": redraw,
+                                      "released": entry.get("released", 0), "fresh_before": entry.get("fresh_before")})
                 self.mark_done("plan", new)
             r = new["replanned"]
             n_fresh = sum(len(ix) for ix in new["slices"].values())
@@ -1889,6 +2026,9 @@ class Loop(fr.Controller):
             done_log[str(n)] = {"time": r["time"], "rows_before": r["rows_before"], "rows": new["rows"],
                                 "fresh": n_fresh, "fresh_added": r["fresh_added"], "replay": n_replay,
                                 "set_aside": r["set_aside"]}
+            if r.get("redraw"):
+                done_log[str(n)].update(redraw=r["redraw"], released=r.get("released", 0),
+                                        fresh_before=r.get("fresh_before"))
             rec["rows"] = new["rows"]
             self.save()
             if new.get("init_round") is not None:
@@ -1903,6 +2043,25 @@ class Loop(fr.Controller):
                         else "") + (f" ({r['note']})" if r["note"] else ""))
         finally:
             self.rnum, self.rdir = saved
+
+    def release_used_keys(self, keys, tag):
+        """Take these row keys out of used_keys.txt (a copy of it first: used_keys.before-redraw-TAG.txt), so they
+        count as unused again. Returns how many were there."""
+        path = os.path.join(self.dir, "used_keys.txt")
+        if not keys or not os.path.exists(path):
+            return 0
+        shutil.copyfile(path, os.path.join(self.dir, f"used_keys.before-redraw-{tag}.txt"))
+        with open(path, encoding="utf-8") as fh:
+            lines = [line.strip() for line in fh if line.strip()]
+        keep = [k for k in lines if k not in keys]
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write("".join(k + "\n" for k in keep))
+        os.replace(tmp, path)
+        n = len(lines) - len(keep)
+        self.log(f"replan_round redraw: {n} row keys of the earlier draw back among the unused rows (copy of "
+                 f"used_keys.txt before: used_keys.before-redraw-{tag}.txt)")
+        return n
 
     @staticmethod
     def extra_rows_cfg(cfg, extra):
@@ -2473,15 +2632,20 @@ class Loop(fr.Controller):
             self.log(f"rolled-forward rows under their source's min_think_tokens left out: {rolled_dropped}")
         n_rolled = sum(len(ix) for _, ix in rolled)
         replay, replay_dropped = [], {}
+        replay_blocked = {}
         if init == "best":  # replayed rows meet their source's min_think_tokens too, like rolled-forward rows
             pool, replay_dropped = filter_rolled(best["lineage"], srcs, index)
+            pool, replay_blocked = drop_blocked(pool, blocked_keys())
             replay = pick_replay(pool, replay_count(cfg, recipe, pool, n_new + n_rolled), self.rnum)
             if replay_dropped:
                 self.log(f"rows of the best's lineage under their source's min_think_tokens, never replayed: "
                          f"{replay_dropped}")
+            if replay_blocked:
+                self.log(f"rows of the best's lineage flagged against a test (blocked_keys), never replayed: "
+                         f"{replay_blocked}")
         plan = {"recipe": recipe, "init": init, "init_adapter": best["adapter"] if init == "best" else None,
                 "slices": slices, "rolled": rolled, "lineage": lineage, "replay": replay,
-                "rolled_dropped": rolled_dropped, "replay_dropped": replay_dropped,
+                "rolled_dropped": rolled_dropped, "replay_dropped": replay_dropped, "replay_blocked": replay_blocked,
                 "adapter_scale": adapter_scale(cfg, recipe),
                 "stack_eligible": takes_stack(recipe), "stack_attempt": (stack["attempts"] + 1) if take_stack else 1,
                 "stack_rounds": (stack["rounds"] if take_stack else []) + [self.rnum],
@@ -2523,12 +2687,18 @@ class Loop(fr.Controller):
             if idx:
                 slices.setdefault(n, []).extend(idx)
             left -= len(idx)
-            langs = collections.Counter(feats[n][i][1] for i in idx if feats[n][i][1]) if t.get("steps") else {}
+            if t.get("steps") == "error_fix":
+                langs = collections.Counter(x for i in idx for x in feats[n][i][2])
+            elif t.get("steps"):
+                langs = collections.Counter(feats[n][i][1] for i in idx if feats[n][i][1])
+            else:
+                langs = {}
             report.append({"label": label, "source": n, "matched": len(cand), "wanted": want, "took": len(idx),
                            "topped_up": topped, "build_langs": dict(langs)})
             self.log(f"{label}: {len(cand)} unused rows match, took {len(idx)} of {want}"
                      + (f" ({topped} topped up from the rest of {n})" if topped else "")
-                     + (f"; build commands {dict(langs)}" if langs else ""))
+                     + (f"; {'errors' if t.get('steps') == 'error_fix' else 'build commands'} {dict(langs)}"
+                        if langs else ""))
         return slices, report
 
     def tier_take(self, n, label, cand, keys, take, new_keys, check, srcs):
@@ -2654,6 +2824,9 @@ class Loop(fr.Controller):
             require_script("train_longrun.py", "def load_init_adapter")
             t["init_adapter"] = plan["init_adapter"].replace("\\", "/")
         mem = train_memory(cfg)
+        for k, marker in MEMORY_MARKERS.items():
+            if mem.get(k):
+                require_script("train_longrun.py", marker)
         if mem:
             t.update(mem)
             self.log(f"loop.yaml train_memory: {mem} (memory only: the training maths stay the same)")
