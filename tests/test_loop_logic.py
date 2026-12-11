@@ -4862,7 +4862,8 @@ def test_live_round7_long():
     news = [s for s in cfg["sources"] if s["name"].endswith(f"_{seq // 1024}k")]
     assert len(news) == 11 and all(s["share"] == 0 for s in news)
     fn = [s for s in news if "flashnext" in s["name"]]
-    assert all("thinking" not in s["files"] and s["files"].count("train-*") == 2 for s in fn), fn
+    assert all("thinking" not in s["files"] and "claudecode" not in s["files"] and s["files"].count("train-*") == 5
+               for s in fn), fn
 
 
 def test_replan_round_redraw():

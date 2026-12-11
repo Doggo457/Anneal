@@ -403,6 +403,9 @@ sources:
 # (share 0). Open-SWE one pool per language, so a tier knows a step's language; Qwen3.8-Flash-Next's own card puts it
 # above Qwen3.8-27B on SWE-bench Multilingual (81.0 vs 73.8), SWE-bench Pro (62.5 vs 61.7) and LiveCodeBench v6
 # (91.9 vs 90.3); only its xhigh runs (the thinking-low and thinking-medium folders stay out).
+# Flash-Next runs from four agent setups (OpenHands, mini-swe-agent, opencode, SWE-agent; the other three only in
+# swe-rebench-v2, scale-swe is all Python): at 16k the OpenHands runs of both teachers give about 130 error-fix
+# steps, these three about 310 more. The Claude Code setup stays out.
   - name: swe_v4flash_go_16k
     kind: messages
     dataset: nvidia/Open-SWE-Traces                    # CC-BY-4.0; DeepSeek V4-Flash-0731, reasoning_effort max
@@ -482,7 +485,7 @@ sources:
     kind: messages
     dataset: nvidia/Open-SWE-Traces                    # CC-BY-4.0; Qwen3.8-Flash-Next, thinking xhigh (Open-SWE-Traces v2.0)
     revision: ff9795fd83e47a856aacbbe8c3775ba5ec3100c8
-    files: "data/openhands/qwen38_flash_next/scale-swe/train-*,data/openhands/qwen38_flash_next/swe-rebench-v2/train-*"
+    files: "data/openhands/qwen38_flash_next/scale-swe/train-*,data/openhands/qwen38_flash_next/swe-rebench-v2/train-*,data/minisweagent/qwen38_flash_next/swe-rebench-v2/train-*,data/opencode/qwen38_flash_next/swe-rebench-v2/train-*,data/sweagent/qwen38_flash_next/swe-rebench-v2/train-*"
     where: ["resolved=1", "language=go"]
     turns: each
     report_fields: [language]
@@ -497,7 +500,7 @@ sources:
     kind: messages
     dataset: nvidia/Open-SWE-Traces                    # CC-BY-4.0; Qwen3.8-Flash-Next, thinking xhigh (Open-SWE-Traces v2.0)
     revision: ff9795fd83e47a856aacbbe8c3775ba5ec3100c8
-    files: "data/openhands/qwen38_flash_next/scale-swe/train-*,data/openhands/qwen38_flash_next/swe-rebench-v2/train-*"
+    files: "data/openhands/qwen38_flash_next/scale-swe/train-*,data/openhands/qwen38_flash_next/swe-rebench-v2/train-*,data/minisweagent/qwen38_flash_next/swe-rebench-v2/train-*,data/opencode/qwen38_flash_next/swe-rebench-v2/train-*,data/sweagent/qwen38_flash_next/swe-rebench-v2/train-*"
     where: ["resolved=1", "language=ts"]
     turns: each
     report_fields: [language]
@@ -512,7 +515,7 @@ sources:
     kind: messages
     dataset: nvidia/Open-SWE-Traces                    # CC-BY-4.0; Qwen3.8-Flash-Next, thinking xhigh (Open-SWE-Traces v2.0)
     revision: ff9795fd83e47a856aacbbe8c3775ba5ec3100c8
-    files: "data/openhands/qwen38_flash_next/scale-swe/train-*,data/openhands/qwen38_flash_next/swe-rebench-v2/train-*"
+    files: "data/openhands/qwen38_flash_next/scale-swe/train-*,data/openhands/qwen38_flash_next/swe-rebench-v2/train-*,data/minisweagent/qwen38_flash_next/swe-rebench-v2/train-*,data/opencode/qwen38_flash_next/swe-rebench-v2/train-*,data/sweagent/qwen38_flash_next/swe-rebench-v2/train-*"
     where: ["resolved=1", "language=js"]
     turns: each
     report_fields: [language]
@@ -527,7 +530,7 @@ sources:
     kind: messages
     dataset: nvidia/Open-SWE-Traces                    # CC-BY-4.0; Qwen3.8-Flash-Next, thinking xhigh (Open-SWE-Traces v2.0)
     revision: ff9795fd83e47a856aacbbe8c3775ba5ec3100c8
-    files: "data/openhands/qwen38_flash_next/scale-swe/train-*,data/openhands/qwen38_flash_next/swe-rebench-v2/train-*"
+    files: "data/openhands/qwen38_flash_next/scale-swe/train-*,data/openhands/qwen38_flash_next/swe-rebench-v2/train-*,data/minisweagent/qwen38_flash_next/swe-rebench-v2/train-*,data/opencode/qwen38_flash_next/swe-rebench-v2/train-*,data/sweagent/qwen38_flash_next/swe-rebench-v2/train-*"
     where: ["resolved=1", "language=rust"]
     turns: each
     report_fields: [language]
@@ -542,7 +545,7 @@ sources:
     kind: messages
     dataset: nvidia/Open-SWE-Traces                    # CC-BY-4.0; Qwen3.8-Flash-Next, thinking xhigh (Open-SWE-Traces v2.0)
     revision: ff9795fd83e47a856aacbbe8c3775ba5ec3100c8
-    files: "data/openhands/qwen38_flash_next/scale-swe/train-*,data/openhands/qwen38_flash_next/swe-rebench-v2/train-*"
+    files: "data/openhands/qwen38_flash_next/scale-swe/train-*,data/openhands/qwen38_flash_next/swe-rebench-v2/train-*,data/minisweagent/qwen38_flash_next/swe-rebench-v2/train-*,data/opencode/qwen38_flash_next/swe-rebench-v2/train-*,data/sweagent/qwen38_flash_next/swe-rebench-v2/train-*"
     where: ["resolved=1", "language=java"]
     turns: each
     report_fields: [language]
